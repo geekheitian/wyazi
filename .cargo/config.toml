@@ -1,2 +1,3 @@
-[target.x86_64-pc-windows-gnu]
-linker = "/mnt/c/Users/hei_t/Projects/wyazi/linker.sh"
+# Machine-specific linker settings are intentionally not checked in.
+# For Windows GNU cross-compilation, copy `.cargo/config.toml.example` to
+# `.cargo/config.toml` and adjust the linker path for your environment.

@@ -2,8 +2,6 @@
 
 A yazi-inspired GUI file manager for Windows, written in Rust with `egui`/`eframe`.
 
-![no screenshot yet]()
-
 ## Features (MVP)
 
 - Three-part layout: breadcrumb + file list + preview pane
@@ -24,20 +22,28 @@ A yazi-inspired GUI file manager for Windows, written in Rust with `egui`/`efram
 | `g g` / `G` | top / bottom |
 | `Ctrl+d` / `Ctrl+u` | half-page down / up |
 | `y` / `x` / `p` | yank / cut / paste |
-| `d` | delete (recycle bin) |
+| `d` | delete (recycle bin, with confirmation) |
 | `r` | rename |
 | `a` / `A` | new file / new folder |
 | `.` | toggle hidden files |
-| `/` | filter, `Esc` to clear |
+| `/` | filter, `Enter`/arrows leave the input, `Esc` to clear |
 | `Ctrl+r` | refresh |
 
 Mouse: click to select, double-click to open.
 
 ## Build
 
-The project cross-compiles from WSL/Linux to a Windows GNU target. The toolchain
-(mingw-w64) is expected at `~/mingw` (extracted debs, see `linker.sh`), and
-`~/.cargo` needs the `x86_64-pc-windows-gnu` target:
+### Local build
+
+```sh
+cargo build
+cargo test
+```
+
+### Windows GNU cross-compilation from WSL/Linux
+
+The toolchain (mingw-w64) is expected at `~/mingw` (extracted debs, see
+`linker.sh`), and `~/.cargo` needs the `x86_64-pc-windows-gnu` target:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
@@ -47,8 +53,10 @@ PATH="$HOME/mingw/usr/bin:$PATH" cargo build --release --target x86_64-pc-window
 The resulting binary is
 `target/x86_64-pc-windows-gnu/release/wyazi.exe`.
 
-`.cargo/config.toml` points rustc at `linker.sh`, which injects the mingw
-include/lib search paths.
+To use the `linker.sh` wrapper, copy `.cargo/config.toml.example` to
+`.cargo/config.toml` and change the `linker` path to the absolute path of
+`linker.sh` on your machine. The checked-in `.cargo/config.toml` contains no
+machine-specific paths, so local builds work without extra configuration.
 
 ## TODO
 

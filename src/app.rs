@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::fs_util::{self, Entry};
 use crate::preview::{self, Preview};
 
+#[derive(Clone)]
 pub enum Dialog {
     Rename { target: PathBuf, value: String },
     NewDir { value: String },
@@ -13,6 +14,13 @@ pub enum Dialog {
 pub struct Yank {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
+}
+
+#[derive(Clone)]
+pub struct DeleteConfirm {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
 }
 
 pub struct App {
@@ -29,10 +37,14 @@ pub struct App {
     pub status_error: bool,
     pub yank: Option<Yank>,
     pub dialog: Option<Dialog>,
+    pub dialog_error: Option<String>,
     pub dialog_focus: bool,
+    pub pending_delete: Option<DeleteConfirm>,
     pub filter: Option<String>,
     pub filter_focus: bool,
     pub pending_g: bool,
+    pub ime_composing: bool,
+    pub page_step: isize,
     pub scroll_to: Option<usize>,
     pub scroll_offset: Option<f32>,
 }
@@ -48,6 +60,10 @@ impl App {
             .filter(|p| p.is_dir())
             .filter(|p| Some(p) != exe_dir.as_ref())
             .unwrap_or_else(fs_util::home);
+        Self::with_cwd(cwd)
+    }
+
+    fn with_cwd(cwd: PathBuf) -> Self {
         let mut app = Self {
             cwd,
             entries: Vec::new(),
@@ -61,10 +77,14 @@ impl App {
             status_error: false,
             yank: None,
             dialog: None,
+            dialog_error: None,
             dialog_focus: false,
+            pending_delete: None,
             filter: None,
             filter_focus: false,
             pending_g: false,
+            ime_composing: false,
+            page_step: 5,
             scroll_to: None,
             scroll_offset: None,
         };
@@ -141,8 +161,8 @@ impl App {
             self.selected = 0;
             self.filter = None;
             self.reload();
-        } else {
-            fs_util::open_with_default(&entry.path);
+        } else if let Err(err) = fs_util::open_with_default(&entry.path) {
+            self.set_error(format!("无法打开文件: {err}"));
         }
     }
 
@@ -195,43 +215,92 @@ impl App {
             self.set_status("剪贴板为空");
             return;
         };
-        let mut errors = 0;
+        let mut errors: Vec<String> = Vec::new();
+        let mut completed = 0usize;
+        let mut skipped = 0usize;
         for src in &yank.paths {
             let Some(name) = src.file_name() else {
                 continue;
             };
-            let dest = fs_util::unique_dest(&self.cwd, name);
+            if yank.cut && same_directory(src.parent(), &self.cwd) {
+                skipped += 1;
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(src) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", src.display()));
+                    continue;
+                }
+            };
+            let dest = match fs_util::unique_dest(&self.cwd, name, meta.is_dir()) {
+                Ok(dest) => dest,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", src.display()));
+                    continue;
+                }
+            };
+            if let Err(err) = fs_util::ensure_valid_copy_dest(src, &dest) {
+                errors.push(format!("{}: {err}", src.display()));
+                continue;
+            }
             let result = if yank.cut {
-                std::fs::rename(src, &dest)
+                fs_util::move_path(src, &dest)
             } else {
                 fs_util::copy_recursive(src, &dest)
             };
-            if result.is_err() {
-                errors += 1;
+            match result {
+                Ok(()) => completed += 1,
+                Err(err) => errors.push(format!("{}: {err}", src.display())),
             }
         }
-        if yank.cut && errors == 0 {
+        if yank.cut && errors.is_empty() {
             self.yank = None;
         }
-        if errors > 0 {
-            self.set_error(format!("粘贴 {errors} 项失败"));
+        self.reload();
+        if !errors.is_empty() {
+            let message = if errors.len() == 1 {
+                format!("粘贴失败: {}", errors[0])
+            } else {
+                format!("粘贴 {} 项失败: {}", errors.len(), errors[0])
+            };
+            self.set_error(message);
+        } else if completed == 0 && skipped > 0 {
+            self.set_status("源与目标目录相同，未执行粘贴");
+        } else if skipped > 0 {
+            self.set_status(format!("粘贴完成，跳过 {skipped} 项"));
         } else {
             self.set_status("粘贴完成");
         }
-        self.reload();
     }
 
-    pub fn delete_selected(&mut self) {
+    pub fn request_delete(&mut self) {
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
-        match trash::delete(&entry.path) {
+        let is_dir = entry.is_dir();
+        self.pending_delete = Some(DeleteConfirm {
+            path: entry.path,
+            name: entry.name,
+            is_dir,
+        });
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        match trash::delete(&pending.path) {
             Ok(()) => {
-                self.set_status(format!("已移入回收站: {}", entry.name));
+                self.set_status(format!("已移入回收站: {}", pending.name));
                 self.reload();
             }
             Err(err) => self.set_error(format!("删除失败: {err}")),
         }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
     }
 
     pub fn start_rename(&mut self) {
@@ -242,7 +311,9 @@ impl App {
             target: entry.path,
             value: entry.name,
         });
+        self.dialog_error = None;
         self.dialog_focus = true;
+        self.ime_composing = false;
     }
 
     pub fn start_new(&mut self, dir: bool) {
@@ -255,43 +326,116 @@ impl App {
                 value: String::new(),
             }
         });
+        self.dialog_error = None;
         self.dialog_focus = true;
+        self.ime_composing = false;
     }
 
     pub fn commit_dialog(&mut self) {
-        let Some(dialog) = self.dialog.take() else {
-            return;
-        };
-        let result = match dialog {
-            Dialog::Rename { target, value } => {
-                let name = value.trim();
-                if name.is_empty() {
-                    return;
+        let result: Result<(), String> = match self.dialog.as_ref() {
+            None => return,
+            Some(Dialog::Rename { target, value }) => {
+                let check_name = fs_util::validate_name(value);
+                if let Err(message) = check_name {
+                    Err(message)
+                } else {
+                    let dest = target
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join(value.as_str());
+                    fs_util::rename_path(target, &dest)
+                        .map_err(|err| format!("重命名失败: {err}"))
                 }
-                let dest = target.parent().unwrap_or(Path::new(".")).join(name);
-                std::fs::rename(&target, &dest)
             }
-            Dialog::NewDir { value } => {
-                let name = value.trim();
-                if name.is_empty() {
-                    return;
+            Some(Dialog::NewDir { value }) => {
+                let check_name = fs_util::validate_name(value);
+                if let Err(message) = check_name {
+                    Err(message)
+                } else {
+                    std::fs::create_dir(self.cwd.join(value.as_str()))
+                        .map_err(|err| format!("新建文件夹失败: {err}"))
                 }
-                std::fs::create_dir(self.cwd.join(name))
             }
-            Dialog::NewFile { value } => {
-                let name = value.trim();
-                if name.is_empty() {
-                    return;
+            Some(Dialog::NewFile { value }) => {
+                let check_name = fs_util::validate_name(value);
+                if let Err(message) = check_name {
+                    Err(message)
+                } else {
+                    std::fs::File::create_new(self.cwd.join(value.as_str()))
+                        .map(|_| ())
+                        .map_err(|err| format!("新建文件失败: {err}"))
                 }
-                std::fs::File::create_new(self.cwd.join(name)).map(|_| ())
             }
         };
         match result {
             Ok(()) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.dialog_focus = false;
                 self.set_status("完成");
                 self.reload();
             }
-            Err(err) => self.set_error(format!("操作失败: {err}")),
+            Err(message) => {
+                self.dialog_error = Some(message.clone());
+                self.dialog_focus = true;
+                self.set_error(message);
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        let plain = !modifiers.ctrl && !modifiers.command && !modifiers.alt;
+        let unmodified = plain && !modifiers.shift;
+        if key != egui::Key::G || !plain {
+            self.pending_g = false;
+        }
+        match key {
+            egui::Key::J if unmodified => self.move_sel(1),
+            egui::Key::ArrowDown if plain => self.move_sel(1),
+            egui::Key::K if unmodified => self.move_sel(-1),
+            egui::Key::ArrowUp if plain => self.move_sel(-1),
+            egui::Key::H if unmodified => self.go_parent(),
+            egui::Key::ArrowLeft | egui::Key::Backspace if plain => self.go_parent(),
+            egui::Key::L | egui::Key::O if unmodified => self.enter_selected(),
+            egui::Key::ArrowRight if plain => self.enter_selected(),
+            egui::Key::Enter if plain => self.enter_selected(),
+            egui::Key::PageDown if plain => self.move_sel(20),
+            egui::Key::PageUp if plain => self.move_sel(-20),
+            egui::Key::Home if plain => self.move_to(0),
+            egui::Key::End if plain => self.move_to(usize::MAX),
+            egui::Key::G if plain && modifiers.shift => {
+                self.pending_g = false;
+                self.move_to(usize::MAX);
+            }
+            egui::Key::G if plain && self.pending_g => {
+                self.pending_g = false;
+                self.move_to(0);
+            }
+            egui::Key::G if plain => self.pending_g = true,
+            egui::Key::D if ctrl && !modifiers.alt => self.move_sel(self.page_step.max(5)),
+            egui::Key::U if ctrl && !modifiers.alt => self.move_sel(-self.page_step.max(5)),
+            egui::Key::F if ctrl && !modifiers.alt => self.move_sel(20),
+            egui::Key::B if ctrl && !modifiers.alt => self.move_sel(-20),
+            egui::Key::R if ctrl && !modifiers.alt => self.reload(),
+            egui::Key::Y if unmodified => self.yank_selected(false),
+            egui::Key::X if unmodified => self.yank_selected(true),
+            egui::Key::P if unmodified => self.paste(),
+            egui::Key::D if unmodified => self.request_delete(),
+            egui::Key::R if unmodified => self.start_rename(),
+            egui::Key::A if plain && modifiers.shift => self.start_new(true),
+            egui::Key::A if unmodified => self.start_new(false),
+            egui::Key::Period if plain => self.toggle_hidden(),
+            egui::Key::Slash if plain => {
+                self.filter = Some(String::new());
+                self.filter_focus = true;
+            }
+            egui::Key::Escape if plain => {
+                self.filter = None;
+                self.recompute_visible();
+                self.status.clear();
+            }
+            _ => {}
         }
     }
 
@@ -309,8 +453,206 @@ impl App {
     }
 }
 
+fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
+    let Some(src_parent) = src_parent else {
+        return false;
+    };
+    match (std::fs::canonicalize(src_parent), std::fs::canonicalize(cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_parent == cwd,
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::ui::draw(self, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "wyazi-app-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app_with_files(files: usize) -> (TempDir, App) {
+        let tmp = TempDir::new();
+        for i in 0..files {
+            fs::write(tmp.path().join(format!("f{i:02}.txt")), b"x").unwrap();
+        }
+        let app = App::with_cwd(tmp.path().to_path_buf());
+        (tmp, app)
+    }
+
+    #[test]
+    fn pending_g_resets_on_mapped_and_modifier_keys() {
+        let (_tmp, mut app) = app_with_files(24);
+        app.handle_key(egui::Key::G, egui::Modifiers::NONE);
+        assert!(app.pending_g);
+        app.handle_key(egui::Key::J, egui::Modifiers::NONE);
+        assert!(!app.pending_g);
+        assert_eq!(app.selected, 1);
+
+        app.selected = 5;
+        app.handle_key(egui::Key::G, egui::Modifiers::NONE);
+        assert!(app.pending_g);
+        app.handle_key(egui::Key::G, egui::Modifiers::NONE);
+        assert!(!app.pending_g);
+        assert_eq!(app.selected, 0);
+
+        app.selected = 3;
+        app.handle_key(egui::Key::J, egui::Modifiers::ALT);
+        app.handle_key(egui::Key::J, egui::Modifiers::CTRL);
+        assert_eq!(app.selected, 3);
+
+        app.handle_key(egui::Key::G, egui::Modifiers::NONE);
+        app.handle_key(egui::Key::J, egui::Modifiers::ALT);
+        assert!(!app.pending_g);
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_u_use_page_step_without_deleting() {
+        let (_tmp, mut app) = app_with_files(24);
+        app.page_step = 7;
+        app.handle_key(egui::Key::D, egui::Modifiers::CTRL);
+        assert_eq!(app.selected, 7);
+        assert!(app.pending_delete.is_none());
+        app.handle_key(egui::Key::D, egui::Modifiers::ALT);
+        assert_eq!(app.selected, 7);
+        assert!(app.pending_delete.is_none());
+        app.handle_key(egui::Key::D, egui::Modifiers::NONE);
+        assert!(app.pending_delete.is_some());
+        app.cancel_delete();
+        app.handle_key(egui::Key::U, egui::Modifiers::CTRL);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn shift_d_and_shift_r_do_not_trigger_lowercase_shortcuts() {
+        let (_tmp, mut app) = app_with_files(3);
+        app.handle_key(egui::Key::D, egui::Modifiers::SHIFT);
+        assert!(app.pending_delete.is_none());
+        app.handle_key(egui::Key::R, egui::Modifiers::SHIFT);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn rename_refuses_to_overwrite_existing_file() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.dialog = Some(Dialog::Rename {
+            target: a.clone(),
+            value: "b.txt".to_owned(),
+        });
+        app.dialog_focus = false;
+        app.commit_dialog();
+        assert!(matches!(app.dialog, Some(Dialog::Rename { .. })));
+        assert!(app.dialog_error.is_some());
+        assert!(app.dialog_focus);
+        assert!(app.status_error);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        match &app.dialog {
+            Some(Dialog::Rename { value, .. }) => assert_eq!(value, "b.txt"),
+            _ => panic!("dialog should stay open with input preserved"),
+        }
+    }
+
+    #[test]
+    fn invalid_rename_keeps_dialog_and_input() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.dialog = Some(Dialog::Rename {
+            target: a.clone(),
+            value: "bad/name".to_owned(),
+        });
+        app.commit_dialog();
+        assert!(app.dialog_error.is_some());
+        assert!(a.exists());
+        match &app.dialog {
+            Some(Dialog::Rename { value, .. }) => assert_eq!(value, "bad/name"),
+            _ => panic!("dialog should stay open with input preserved"),
+        }
+    }
+
+    #[test]
+    fn cut_paste_into_same_directory_is_noop() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.yank_selected(true);
+        app.paste();
+        assert!(a.exists());
+        assert!(!tmp.path().join("a (1).txt").exists());
+        assert!(app.yank.is_none());
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn paste_reports_error_for_copy_into_source_subdirectory() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("src");
+        let inner = src.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let mut app = App::with_cwd(inner.clone());
+        app.yank = Some(Yank {
+            paths: vec![src.clone()],
+            cut: false,
+        });
+        app.paste();
+        assert!(app.status_error);
+        assert!(app.status.contains("子目录"));
+        assert!(!inner.join("src").exists());
+    }
+
+    #[test]
+    fn valid_rename_moves_file_and_closes_dialog() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let c = tmp.path().join("c.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.dialog = Some(Dialog::Rename {
+            target: a.clone(),
+            value: "c.txt".to_owned(),
+        });
+        app.commit_dialog();
+        assert!(app.dialog.is_none());
+        assert!(app.dialog_error.is_none());
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&c).unwrap(), "A");
     }
 }

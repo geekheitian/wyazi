@@ -23,37 +23,31 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     preview_panel(app, ui);
     file_list(app, ui);
     dialog_window(app, ui.ctx());
+    delete_confirm_window(app, ui.ctx());
 }
 
 fn handle_input(app: &mut App, ctx: &egui::Context) {
     let events = ctx.input(|i| i.events.clone());
 
-    if app.dialog.is_some() {
-        for event in &events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                ..
-            } = event
-            {
-                match key {
-                    Key::Escape => {
-                        app.dialog = None;
-                        app.dialog_focus = false;
-                    }
-                    Key::Enter => {
-                        app.dialog_focus = false;
-                        app.commit_dialog();
-                    }
-                    _ => {}
+    for event in &events {
+        if let egui::Event::Ime(ime) = event {
+            match ime {
+                egui::ImeEvent::Preedit { text, .. } => {
+                    app.ime_composing = !text.is_empty();
                 }
+                egui::ImeEvent::Commit(_) => {
+                    app.ime_composing = false;
+                }
+                #[allow(deprecated)]
+                egui::ImeEvent::Disabled => {
+                    app.ime_composing = false;
+                }
+                _ => {}
             }
         }
-        return;
     }
 
-    let search_focused = ctx.memory(|m| m.has_focus(search_id()));
-    if search_focused {
+    if app.dialog.is_some() {
         for event in &events {
             if let egui::Event::Key {
                 key: Key::Escape,
@@ -61,70 +55,100 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
                 ..
             } = event
             {
-                app.filter = None;
-                app.recompute_visible();
-                ctx.memory_mut(|m| m.surrender_focus(search_id()));
+                app.dialog = None;
+                app.dialog_error = None;
+                app.dialog_focus = false;
+                app.ime_composing = false;
+            }
+        }
+        return;
+    }
+
+    if app.pending_delete.is_some() {
+        for event in &events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            match key {
+                Key::Y | Key::Enter
+                    if !modifiers.ctrl && !modifiers.alt && !modifiers.command =>
+                {
+                    app.confirm_delete();
+                    break;
+                }
+                Key::N | Key::Escape => {
+                    app.cancel_delete();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    let search_focused = ctx.memory(|m| m.has_focus(search_id()));
+    if search_focused {
+        let has_ime_event = events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)));
+        for event in &events {
+            let egui::Event::Key {
+                key, pressed: true, ..
+            } = event
+            else {
+                continue;
+            };
+            match key {
+                Key::Escape => {
+                    app.filter = None;
+                    app.filter_focus = false;
+                    app.recompute_visible();
+                    ctx.memory_mut(|m| m.surrender_focus(search_id()));
+                }
+                Key::Enter => {
+                    if app.ime_composing || has_ime_event {
+                        continue;
+                    }
+                    app.filter_focus = false;
+                    ctx.memory_mut(|m| m.surrender_focus(search_id()));
+                }
+                Key::ArrowDown => {
+                    if app.ime_composing || has_ime_event {
+                        continue;
+                    }
+                    app.filter_focus = false;
+                    ctx.memory_mut(|m| m.surrender_focus(search_id()));
+                    app.move_sel(1);
+                }
+                Key::ArrowUp => {
+                    if app.ime_composing || has_ime_event {
+                        continue;
+                    }
+                    app.filter_focus = false;
+                    ctx.memory_mut(|m| m.surrender_focus(search_id()));
+                    app.move_sel(-1);
+                }
+                _ => {}
             }
         }
         return;
     }
 
     for event in &events {
-        let egui::Event::Key {
+        if let egui::Event::Key {
             key,
             pressed: true,
             modifiers,
             ..
         } = event
-        else {
-            continue;
-        };
-        let ctrl = modifiers.command;
-        match key {
-            Key::J | Key::ArrowDown => app.move_sel(1),
-            Key::K | Key::ArrowUp => app.move_sel(-1),
-            Key::H | Key::ArrowLeft | Key::Backspace => app.go_parent(),
-            Key::L | Key::ArrowRight | Key::Enter | Key::O => app.enter_selected(),
-            Key::PageDown => app.move_sel(20),
-            Key::PageUp => app.move_sel(-20),
-            Key::Home => app.move_to(0),
-            Key::End => app.move_to(usize::MAX),
-            Key::G if modifiers.shift => {
-                app.pending_g = false;
-                app.move_to(usize::MAX);
-            }
-            Key::G if app.pending_g => {
-                app.pending_g = false;
-                app.move_to(0);
-            }
-            Key::G => app.pending_g = true,
-            Key::D if ctrl => app.move_sel(5),
-            Key::U if ctrl => app.move_sel(-5),
-            Key::F if ctrl => app.move_sel(20),
-            Key::B if ctrl => app.move_sel(-20),
-            Key::R if ctrl => app.reload(),
-            Key::Y if !ctrl => app.yank_selected(false),
-            Key::X if !ctrl => app.yank_selected(true),
-            Key::P if !ctrl => app.paste(),
-            Key::D => app.delete_selected(),
-            Key::R => app.start_rename(),
-            Key::A if modifiers.shift => app.start_new(true),
-            Key::A => app.start_new(false),
-            Key::Period => app.toggle_hidden(),
-            Key::Slash => {
-                app.filter = Some(String::new());
-                app.filter_focus = true;
-            }
-            Key::Escape => {
-                app.filter = None;
-                app.recompute_visible();
-                app.status.clear();
-            }
-            _ => {
-                if *key != Key::G {
-                    app.pending_g = false;
-                }
-            }
+        {
+            app.handle_key(*key, *modifiers);
         }
     }
 }
@@ -317,8 +341,7 @@ fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
                     let tex_size = texture.resolution_vec2();
                     let scale = (avail.x / tex_size.x)
                         .min(avail.y / tex_size.y)
-                        .min(1.0)
-                        .max(0.05);
+                        .clamp(0.05, 1.0);
                     let shown = tex_size * scale;
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
                         texture.id(),
@@ -328,9 +351,9 @@ fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
                 Some(Preview::Binary { size }) => {
                     ui.label(format!("二进制文件 · {}", fs_util::human_size(*size)));
                 }
-                Some(Preview::TooLarge { size }) => {
+                Some(Preview::TooLarge { size, reason }) => {
                     ui.label(format!(
-                        "文件过大，跳过预览 · {}",
+                        "{reason}，跳过预览 · {}",
                         fs_util::human_size(*size)
                     ));
                 }
@@ -391,8 +414,10 @@ fn file_list(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
 
+        let view_h = out.inner_rect.height();
+        let half_page = ((view_h / ROW_HEIGHT).floor() as isize) / 2;
+        app.page_step = half_page.max(5);
         if let Some(target) = app.scroll_to.take() {
-            let view_h = out.inner_rect.height();
             let top = (out.state.clamped_offset().y / ROW_HEIGHT).floor() as usize;
             let visible = (view_h / ROW_HEIGHT).ceil() as usize + 1;
             if target < top || target >= top + visible {
@@ -442,20 +467,23 @@ fn paint_row(ui: &egui::Ui, rect: egui::Rect, entry: &fs_util::Entry, selected: 
         marker_color,
     );
 
-    let name_width = (rect.width() - META_WIDTH - 30.0).max(60.0);
+    let name_left = rect.left() + 28.0;
+    let name_right = rect.right() - META_WIDTH;
+    let name_width = (name_right - name_left).max(20.0);
     let mut name = entry.name.clone();
     if entry.kind == Kind::Dir {
         name.push('/');
     }
-    let max_chars = (name_width / 8.2) as usize;
-    if max_chars > 1 && name.chars().count() > max_chars {
-        name = name.chars().take(max_chars - 1).collect::<String>() + "…";
-    }
-    painter.text(
-        egui::pos2(rect.left() + 28.0, y),
-        Align2::LEFT_CENTER,
-        name,
-        font,
+    let mut job = egui::text::LayoutJob::simple(name, font, name_color, f32::INFINITY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name_width);
+    let galley = painter.layout_job(job);
+    let clip_rect = egui::Rect::from_min_max(
+        egui::pos2(name_left, rect.top()),
+        egui::pos2(name_right, rect.bottom()),
+    );
+    painter.with_clip_rect(clip_rect).galley(
+        egui::pos2(name_left, y - galley.size().y / 2.0),
+        galley,
         name_color,
     );
 
@@ -491,6 +519,8 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
     };
     let mut commit = false;
     let mut cancel = false;
+    let mut clear_error = false;
+    let mut refocus = false;
 
     let (title, hint) = match &dialog {
         Dialog::Rename { .. } => ("重命名", "新名称"),
@@ -500,6 +530,9 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
     let value = match &mut dialog {
         Dialog::Rename { value, .. } | Dialog::NewDir { value } | Dialog::NewFile { value } => value,
     };
+    let error_text = app.dialog_error.clone();
+    let focus = app.dialog_focus;
+    let ime_composing = app.ime_composing;
 
     egui::Window::new(title)
         .collapsible(false)
@@ -511,8 +544,15 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
                     .hint_text(hint)
                     .desired_width(320.0),
             );
-            if app.dialog_focus {
+            if focus {
                 resp.request_focus();
+            }
+            if resp.changed() {
+                clear_error = true;
+            }
+            if let Some(message) = &error_text {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(235, 110, 110), message);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -523,13 +563,62 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
                     cancel = true;
                 }
             });
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            if ime_composing || ime_event {
+                if resp.lost_focus() {
+                    refocus = true;
+                }
+            } else if enter && (resp.lost_focus() || resp.has_focus()) {
+                commit = true;
+            }
         });
 
-    app.dialog_focus = false;
+    app.dialog_focus = refocus;
+    if clear_error {
+        app.dialog_error = None;
+    }
+    if cancel {
+        app.dialog = None;
+        app.dialog_error = None;
+        app.dialog_focus = false;
+        app.ime_composing = false;
+        return;
+    }
     if commit {
         app.dialog = Some(dialog);
         app.commit_dialog();
-    } else if !cancel {
+    } else {
         app.dialog = Some(dialog);
+    }
+}
+
+fn delete_confirm_window(app: &mut App, ctx: &egui::Context) {
+    let Some(pending) = app.pending_delete.clone() else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    egui::Window::new("确认删除")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            let kind = if pending.is_dir { "文件夹" } else { "文件" };
+            ui.label(format!("将{kind} “{}” 移入回收站？", pending.name));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("移入回收站 (y)").clicked() {
+                    confirm = true;
+                }
+                if ui.button("取消 (n)").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        app.confirm_delete();
+    } else if cancel {
+        app.cancel_delete();
     }
 }

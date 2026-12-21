@@ -1,0 +1,5 @@
+# Copy this file to `.cargo/config.toml` on machines that cross-compile to
+# x86_64-pc-windows-gnu, then adjust `linker` to the absolute path of your
+# MinGW linker wrapper (see `linker.sh` in the repository root).
+[target.x86_64-pc-windows-gnu]
+linker = "/absolute/path/to/wyazi/linker.sh"
