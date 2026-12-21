@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, FontId, Key, Sense};
 
@@ -194,16 +194,12 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button("🔍").on_hover_text("过滤 (/)").clicked() {
                     search_open = true;
                 }
-                let current = app
-                    .drives
-                    .iter()
-                    .find(|d| app.cwd.starts_with(d.as_path()))
-                    .cloned();
+                let current = current_volume(&app.drives, &app.cwd).map(Path::to_path_buf);
                 egui::ComboBox::from_id_salt("drive_combo")
                     .selected_text(
                         current
                             .map(|d| d.display().to_string())
-                            .unwrap_or_else(|| "盘符".to_owned()),
+                            .unwrap_or_else(|| volume_placeholder().to_owned()),
                     )
                     .width(80.0)
                     .show_ui(ui, |ui| {
@@ -272,6 +268,27 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
         app.recompute_visible();
         ui.ctx().memory_mut(|m| m.surrender_focus(search_id()));
     }
+}
+
+fn volume_placeholder() -> &'static str {
+    #[cfg(windows)]
+    {
+        "盘符"
+    }
+    #[cfg(not(windows))]
+    {
+        "卷"
+    }
+}
+
+/// Longest matching volume prefix, so `/Volumes/USB/work` picks `/Volumes/USB`
+/// instead of `/`.
+fn current_volume<'a>(volumes: &'a [PathBuf], cwd: &Path) -> Option<&'a Path> {
+    volumes
+        .iter()
+        .filter(|volume| cwd.starts_with(volume.as_path()))
+        .max_by_key(|volume| volume.components().count())
+        .map(PathBuf::as_path)
 }
 
 fn status_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -620,5 +637,36 @@ fn delete_confirm_window(app: &mut App, ctx: &egui::Context) {
         app.confirm_delete();
     } else if cancel {
         app.cancel_delete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_volume_uses_longest_prefix_match() {
+        let volumes = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/Volumes/USB"),
+            PathBuf::from("/Volumes/USB/extra"),
+        ];
+        assert_eq!(
+            current_volume(&volumes, Path::new("/Volumes/USB/work")),
+            Some(Path::new("/Volumes/USB"))
+        );
+        assert_eq!(
+            current_volume(&volumes, Path::new("/Volumes/USB/extra/data")),
+            Some(Path::new("/Volumes/USB/extra"))
+        );
+        assert_eq!(
+            current_volume(&volumes, Path::new("/Users/me")),
+            Some(Path::new("/"))
+        );
+        assert_eq!(
+            current_volume(&volumes, Path::new("/Volumes/USB2")),
+            Some(Path::new("/"))
+        );
+        assert_eq!(current_volume(&[], Path::new("/")), None);
     }
 }

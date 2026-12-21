@@ -51,15 +51,14 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        // Double-clicked from Explorer the cwd is the exe's folder; start at home instead.
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
-        let cwd = std::env::current_dir()
-            .ok()
-            .filter(|p| p.is_dir())
-            .filter(|p| Some(p) != exe_dir.as_ref())
-            .unwrap_or_else(fs_util::home);
+        let cwd = resolve_initial_cwd(
+            std::env::current_dir().ok(),
+            exe_dir.as_deref(),
+            fs_util::home(),
+        );
         Self::with_cwd(cwd)
     }
 
@@ -453,6 +452,42 @@ impl App {
     }
 }
 
+/// Picks the directory the app starts in. Finder launches a `.app` with cwd `/`
+/// or inside the bundle, and double-clicking on Windows starts in the exe's
+/// folder; both cases fall back to home.
+fn resolve_initial_cwd(
+    current_dir: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    home: PathBuf,
+) -> PathBuf {
+    let Some(dir) = current_dir else {
+        return home;
+    };
+    if dir == Path::new("/") {
+        return home;
+    }
+    if is_inside_app_bundle(&dir) {
+        return home;
+    }
+    if !dir.is_dir() {
+        return home;
+    }
+    if exe_dir.is_some_and(|exe| dir == exe) {
+        return home;
+    }
+    dir
+}
+
+fn is_inside_app_bundle(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".app")
+    })
+}
+
 fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
     let Some(src_parent) = src_parent else {
         return false;
@@ -636,6 +671,46 @@ mod tests {
         assert!(app.status_error);
         assert!(app.status.contains("子目录"));
         assert!(!inner.join("src").exists());
+    }
+
+    #[test]
+    fn resolve_initial_cwd_falls_back_for_root_bundle_and_exe_dir() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        assert_eq!(
+            resolve_initial_cwd(Some(work.clone()), None, home.clone()),
+            work
+        );
+        assert_eq!(
+            resolve_initial_cwd(Some(PathBuf::from("/")), None, home.clone()),
+            home
+        );
+        let bundle = tmp
+            .path()
+            .join("wyazi.app")
+            .join("Contents")
+            .join("MacOS");
+        fs::create_dir_all(&bundle).unwrap();
+        assert_eq!(
+            resolve_initial_cwd(Some(bundle), None, home.clone()),
+            home
+        );
+        let exe_dir = tmp.path().join("exe");
+        fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(
+            resolve_initial_cwd(Some(exe_dir.clone()), Some(&exe_dir), home.clone()),
+            home
+        );
+        let missing = tmp.path().join("missing");
+        assert_eq!(
+            resolve_initial_cwd(Some(missing), None, home.clone()),
+            home
+        );
+        assert_eq!(resolve_initial_cwd(None, None, home.clone()), home);
     }
 
     #[test]

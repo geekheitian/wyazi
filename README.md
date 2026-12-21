@@ -1,6 +1,6 @@
 # wyazi
 
-A yazi-inspired GUI file manager for Windows, written in Rust with `egui`/`eframe`.
+A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `egui`/`eframe`.
 
 ## Features (MVP)
 
@@ -9,8 +9,8 @@ A yazi-inspired GUI file manager for Windows, written in Rust with `egui`/`efram
 - Async-free but fast directory listing, filtered and sorted (dirs first)
 - Preview: syntax-highlighted text, images, binary/large-file fallbacks
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
-- Drive switcher, hidden-file toggle, incremental filter
-- CJK fonts loaded from Windows (`Deng.ttf`, fallback `simhei.ttf`)
+- Drive/volume switcher, hidden-file toggle, incremental filter
+- CJK fonts loaded from system fonts on Windows, macOS, and Linux
 
 ## Keybindings
 
@@ -40,6 +40,28 @@ cargo build
 cargo test
 ```
 
+### macOS packaging
+
+On macOS, build the release binary and package `wyazi.app`, a `.zip`, and a `.dmg`
+into `dist/`:
+
+```sh
+./scripts/package-macos.sh
+```
+
+Optional environment variables:
+
+- `VERSION`: release version (defaults to the `version` in `Cargo.toml`)
+- `TARGET`: Rust target such as `aarch64-apple-darwin` or `x86_64-apple-darwin`
+- `OUT_DIR`: output directory (defaults to `dist`)
+
+The `.app` is ad-hoc signed. It is not notarized, so macOS Gatekeeper may block the
+first launch. After copying `wyazi.app` to `/Applications`, clear the quarantine flag:
+
+```sh
+xattr -cr /Applications/wyazi.app
+```
+
 ### Windows GNU cross-compilation from WSL/Linux
 
 The toolchain (mingw-w64) is expected at `~/mingw` (extracted debs, see
@@ -57,6 +79,12 @@ To use the `linker.sh` wrapper, copy `.cargo/config.toml.example` to
 `.cargo/config.toml` and change the `linker` path to the absolute path of
 `linker.sh` on your machine. The checked-in `.cargo/config.toml` contains no
 machine-specific paths, so local builds work without extra configuration.
+
+### Releases
+
+Pushing a tag matching `v*` (for example `git tag v0.1.0 && git push origin v0.1.0`)
+triggers the GitHub Actions release workflow, which builds macOS and Windows
+packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 

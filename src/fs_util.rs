@@ -34,6 +34,7 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
+#[cfg(windows)]
 pub fn drives() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for letter in 'A'..='Z' {
@@ -48,17 +49,60 @@ pub fn drives() -> Vec<PathBuf> {
     out
 }
 
+#[cfg(target_os = "macos")]
+pub fn drives() -> Vec<PathBuf> {
+    collect_macos_volumes(Path::new("/Volumes"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
+}
+
+/// Returns the root volume followed by mounted volumes under `volumes_dir`.
+/// Symlinks that resolve to `/` (such as `Macintosh HD -> /`) are skipped.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn collect_macos_volumes(volumes_dir: &Path) -> Vec<PathBuf> {
+    let root = PathBuf::from("/");
+    let mut volumes = vec![root.clone()];
+    let Ok(entries) = fs::read_dir(volumes_dir) else {
+        return volumes;
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for item in entries.flatten() {
+        let path = item.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let resolves_to_root = fs::canonicalize(&path)
+            .map(|canon| canon == root)
+            .unwrap_or(false);
+        if resolves_to_root {
+            continue;
+        }
+        found.push(path);
+    }
+    found.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    found.dedup();
+    volumes.extend(found);
+    volumes
+}
+
 pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(path)? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
-        let hidden = is_hidden(&name, &item);
+        let meta = item.metadata().ok();
+        let hidden = is_hidden(&name, meta.as_ref());
         if hidden && !show_hidden {
             continue;
         }
         let path = item.path();
-        let meta = item.metadata().ok();
         let kind = match item.file_type() {
             Ok(ft) if ft.is_symlink() => {
                 if path.is_dir() {
@@ -89,19 +133,27 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn is_hidden(name: &str, item: &std::fs::DirEntry) -> bool {
+fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
     if name.starts_with('.') {
         return true;
     }
+    let _ = meta;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if let Ok(meta) = item.metadata() {
+        if let Some(meta) = meta {
             return meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
         }
     }
-    let _ = item;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        if let Some(meta) = meta {
+            return meta.st_flags() & UF_HIDDEN != 0;
+        }
+    }
     false
 }
 
@@ -647,6 +699,30 @@ mod tests {
         assert_eq!(human_size(1536), "1.5 K");
         assert_eq!(human_size(1024 * 1024), "1.0 M");
         assert_eq!(human_size(1024u64.pow(4)), "1.0 T");
+    }
+
+    #[test]
+    fn collect_macos_volumes_lists_root_then_sorted_mounts() {
+        let tmp = TempDir::new();
+        let volumes = tmp.path().join("Volumes");
+        fs::create_dir_all(volumes.join("USB")).unwrap();
+        fs::create_dir_all(volumes.join("Backup")).unwrap();
+        fs::write(volumes.join("not-a-volume.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/", volumes.join("Macintosh HD")).unwrap();
+        }
+
+        let got = collect_macos_volumes(&volumes);
+        assert_eq!(got[0], PathBuf::from("/"));
+        assert_eq!(
+            got[1..].to_vec(),
+            vec![volumes.join("Backup"), volumes.join("USB")]
+        );
+
+        let missing = tmp.path().join("missing");
+        assert_eq!(collect_macos_volumes(&missing), vec![PathBuf::from("/")]);
     }
 
     #[test]
