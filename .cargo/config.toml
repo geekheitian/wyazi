@@ -1,0 +1,2 @@
+[target.x86_64-pc-windows-gnu]
+linker = "/mnt/c/Users/hei_t/Projects/wyazi/linker.sh"
