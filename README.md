@@ -6,7 +6,7 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 
 - Three-part layout: breadcrumb + file list + preview pane
 - Vim-style keyboard navigation
-- Async-free but fast directory listing, filtered and sorted (dirs first)
+- Async directory loading with debounced filesystem watching (auto-refresh)
 - Preview: syntax-highlighted text, images, binary/large-file fallbacks
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
 - Drive/volume switcher, hidden-file toggle, incremental filter
@@ -88,7 +88,6 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Async directory loading / file watching
 - Multi-select and batch operations
 - Tabs, bookmarks, trash view
 - Archive browsing (zip/tar)

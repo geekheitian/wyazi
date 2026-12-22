@@ -22,7 +22,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(app::App::new()))
+            Ok(Box::new(app::App::new(&cc.egui_ctx)))
         }),
     )
 }

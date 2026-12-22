@@ -1,7 +1,33 @@
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::fs_util::{self, Entry};
 use crate::preview::{self, Preview};
+
+/// Coalesce bursts of filesystem events before reloading the directory.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// How to pick the selection once an async directory load completes.
+#[derive(Clone)]
+enum SelectAfterLoad {
+    /// First visible entry (navigation into a new directory).
+    First,
+    /// A specific path, e.g. the directory we navigated up from.
+    Path(PathBuf),
+    /// Keep the previously selected path if it still exists.
+    Keep,
+}
+
+struct PendingLoad {
+    seq: u64,
+    receiver: Receiver<io::Result<Vec<Entry>>>,
+    select: SelectAfterLoad,
+    previous_selected: Option<PathBuf>,
+}
 
 #[derive(Clone)]
 pub enum Dialog {
@@ -47,10 +73,17 @@ pub struct App {
     pub page_step: isize,
     pub scroll_to: Option<usize>,
     pub scroll_offset: Option<f32>,
+    context: Option<egui::Context>,
+    load_seq: u64,
+    pending_load: Option<PendingLoad>,
+    _watcher: Option<RecommendedWatcher>,
+    watched_dir: Option<PathBuf>,
+    watch_rx: Option<Receiver<notify::Result<Event>>>,
+    watch_dirty_since: Option<Instant>,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
@@ -59,7 +92,10 @@ impl App {
             exe_dir.as_deref(),
             fs_util::home(),
         );
-        Self::with_cwd(cwd)
+        let mut app = Self::with_cwd(cwd);
+        app.context = Some(ctx.clone());
+        app.ensure_watcher();
+        app
     }
 
     fn with_cwd(cwd: PathBuf) -> Self {
@@ -86,12 +122,21 @@ impl App {
             page_step: 5,
             scroll_to: None,
             scroll_offset: None,
+            context: None,
+            load_seq: 0,
+            pending_load: None,
+            _watcher: None,
+            watched_dir: None,
+            watch_rx: None,
+            watch_dirty_since: None,
         };
-        app.reload();
+        // Startup load is synchronous so the first frame has content; all
+        // subsequent loads run on a worker thread.
+        app.apply_listing_direct();
         app
     }
 
-    pub fn reload(&mut self) {
+    fn apply_listing_direct(&mut self) {
         match fs_util::read_dir(&self.cwd, self.show_hidden) {
             Ok(entries) => {
                 self.entries = entries;
@@ -105,6 +150,192 @@ impl App {
         self.recompute_visible();
         self.preview = None;
         self.preview_path = None;
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.pending_load.is_some()
+    }
+
+    pub fn reload(&mut self) {
+        self.reload_selecting(SelectAfterLoad::Keep);
+    }
+
+    fn reload_selecting(&mut self, select: SelectAfterLoad) {
+        self.ensure_watcher();
+        self.load_seq += 1;
+        let seq = self.load_seq;
+        let cwd = self.cwd.clone();
+        let show_hidden = self.show_hidden;
+        let previous_selected = self.selected_entry().map(|entry| entry.path.clone());
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.context.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wyazi-dir-loader".to_owned())
+            .spawn(move || {
+                let result = fs_util::read_dir(&cwd, show_hidden);
+                let _ = tx.send(result);
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending_load = Some(PendingLoad {
+                    seq,
+                    receiver: rx,
+                    select,
+                    previous_selected,
+                });
+            }
+            Err(err) => self.set_error(format!("无法启动目录加载: {err}")),
+        }
+    }
+
+    fn clear_listing(&mut self) {
+        self.entries.clear();
+        self.visible.clear();
+        self.selected = 0;
+        self.scroll_to = None;
+        self.scroll_offset = None;
+        self.preview = None;
+        self.preview_path = None;
+    }
+
+    /// Polls background workers: async directory loads and file-watch events.
+    /// Called once per frame before input handling.
+    pub fn poll_background(&mut self, ctx: Option<&egui::Context>) {
+        self.poll_load();
+        self.poll_watcher(ctx);
+    }
+
+    fn poll_load(&mut self) {
+        let Some(pending) = self.pending_load.as_ref() else {
+            return;
+        };
+        match pending.receiver.try_recv() {
+            Ok(result) => {
+                let pending = self.pending_load.take().expect("checked above");
+                if pending.seq != self.load_seq {
+                    return;
+                }
+                self.apply_listing(result, pending.select, pending.previous_selected);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.pending_load = None;
+                self.set_error("目录加载中断");
+            }
+        }
+    }
+
+    fn apply_listing(
+        &mut self,
+        result: io::Result<Vec<Entry>>,
+        select: SelectAfterLoad,
+        previous_selected: Option<PathBuf>,
+    ) {
+        match result {
+            Ok(entries) => {
+                self.entries = entries;
+                self.status_error = false;
+            }
+            Err(err) => {
+                self.entries.clear();
+                self.set_error(format!("无法读取目录: {err}"));
+            }
+        }
+        self.recompute_visible();
+        match select {
+            SelectAfterLoad::First => {
+                self.selected = 0;
+                self.scroll_to = Some(0);
+            }
+            SelectAfterLoad::Path(path) => {
+                if let Some(index) = self.select_path(&path) {
+                    self.selected = index;
+                    self.scroll_to = Some(index);
+                }
+            }
+            SelectAfterLoad::Keep => {
+                if let Some(path) = previous_selected
+                    && let Some(index) = self.select_path(&path)
+                {
+                    self.selected = index;
+                    self.scroll_to = Some(index);
+                }
+            }
+        }
+        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+        self.preview = None;
+        self.preview_path = None;
+    }
+
+    fn select_path(&self, path: &Path) -> Option<usize> {
+        self.visible
+            .iter()
+            .position(|&i| self.entries[i].path == path)
+    }
+
+    fn ensure_watcher(&mut self) {
+        if self.watched_dir.as_deref() == Some(self.cwd.as_path()) {
+            return;
+        }
+        self._watcher = None;
+        self.watch_rx = None;
+        self.watch_dirty_since = None;
+        self.watched_dir = Some(self.cwd.clone());
+        let Some(ctx) = self.context.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+        let repaint_ctx = ctx.clone();
+        let Ok(mut watcher) = notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        }) else {
+            return;
+        };
+        if watcher
+            .watch(&self.cwd, RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            self._watcher = Some(watcher);
+            self.watch_rx = Some(rx);
+        }
+    }
+
+    fn poll_watcher(&mut self, ctx: Option<&egui::Context>) {
+        let mut disconnected = false;
+        if let Some(rx) = &self.watch_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(event)) => {
+                        if is_relevant_watch_event(&event) && self.watch_dirty_since.is_none() {
+                            self.watch_dirty_since = Some(Instant::now());
+                        }
+                    }
+                    Ok(Err(_)) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.watch_rx = None;
+        }
+        let Some(since) = self.watch_dirty_since else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= WATCH_DEBOUNCE {
+            self.watch_dirty_since = None;
+            self.reload();
+        } else if let Some(ctx) = ctx {
+            ctx.request_repaint_after(WATCH_DEBOUNCE - elapsed);
+        }
     }
 
     pub fn recompute_visible(&mut self) {
@@ -156,39 +387,32 @@ impl App {
             return;
         };
         if entry.is_dir() {
+            self.clear_listing();
             self.cwd = entry.path;
-            self.selected = 0;
             self.filter = None;
-            self.reload();
+            self.reload_selecting(SelectAfterLoad::First);
         } else if let Err(err) = fs_util::open_with_default(&entry.path) {
             self.set_error(format!("无法打开文件: {err}"));
         }
     }
 
     pub fn go_parent(&mut self) {
-        let Some(parent) = self.cwd.parent() else {
+        let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
             return;
         };
         let came_from = self.cwd.clone();
-        self.cwd = parent.to_path_buf();
+        self.clear_listing();
+        self.cwd = parent;
         self.filter = None;
-        self.reload();
-        let index = self
-            .visible
-            .iter()
-            .position(|&i| self.entries[i].path == came_from);
-        if let Some(index) = index {
-            self.selected = index;
-            self.scroll_to = Some(index);
-        }
+        self.reload_selecting(SelectAfterLoad::Path(came_from));
     }
 
     pub fn jump_to(&mut self, path: PathBuf) {
         if path.is_dir() {
+            self.clear_listing();
             self.cwd = path;
-            self.selected = 0;
             self.filter = None;
-            self.reload();
+            self.reload_selecting(SelectAfterLoad::First);
         }
     }
 
@@ -488,6 +712,12 @@ fn is_inside_app_bundle(path: &Path) -> bool {
     })
 }
 
+/// Non-mutating access events (opens/reads/closes) are noise: previewing a
+/// file must not trigger a directory reload.
+fn is_relevant_watch_event(event: &Event) -> bool {
+    !matches!(event.kind, EventKind::Access(_))
+}
+
 fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
     let Some(src_parent) = src_parent else {
         return false;
@@ -543,6 +773,83 @@ mod tests {
         }
         let app = App::with_cwd(tmp.path().to_path_buf());
         (tmp, app)
+    }
+
+    fn wait_for_load(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_loading() {
+            app.poll_background(None);
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for directory load"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn async_reload_loads_entries_and_preserves_selection() {
+        let (tmp, mut app) = app_with_files(2);
+        app.handle_key(egui::Key::J, egui::Modifiers::NONE);
+        let selected_before = app.selected_entry().unwrap().path.clone();
+        fs::write(tmp.path().join("f99.txt"), b"new").unwrap();
+        app.reload();
+        assert!(app.is_loading());
+        wait_for_load(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.selected_entry().unwrap().path, selected_before);
+    }
+
+    #[test]
+    fn navigation_keeps_only_latest_async_load() {
+        let tmp = TempDir::new();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("only-in-first.txt"), b"1").unwrap();
+        fs::write(second.join("only-in-second.txt"), b"2").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.jump_to(first);
+        app.jump_to(second.clone());
+        wait_for_load(&mut app);
+        assert_eq!(app.cwd, second);
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].name, "only-in-second.txt");
+    }
+
+    #[test]
+    fn go_parent_selects_directory_after_async_load() {
+        let tmp = TempDir::new();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("a.txt"), b"a").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.jump_to(sub.clone());
+        wait_for_load(&mut app);
+        app.go_parent();
+        wait_for_load(&mut app);
+        assert_eq!(app.cwd, tmp.path());
+        assert_eq!(app.selected_entry().unwrap().path, sub);
+    }
+
+    #[test]
+    fn access_watch_events_are_ignored() {
+        use notify::event::{AccessKind, CreateKind};
+        let access = Event::new(EventKind::Access(AccessKind::Any));
+        let create = Event::new(EventKind::Create(CreateKind::Any));
+        assert!(!is_relevant_watch_event(&access));
+        assert!(is_relevant_watch_event(&create));
+    }
+
+    #[test]
+    fn due_watch_event_triggers_async_reload() {
+        let (_tmp, mut app) = app_with_files(1);
+        app.watch_dirty_since = Some(Instant::now() - WATCH_DEBOUNCE);
+        app.poll_background(None);
+        assert!(app.is_loading());
+        wait_for_load(&mut app);
     }
 
     #[test]

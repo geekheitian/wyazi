@@ -15,6 +15,7 @@ fn search_id() -> egui::Id {
 }
 
 pub fn draw(app: &mut App, ui: &mut egui::Ui) {
+    app.poll_background(Some(ui.ctx()));
     handle_input(app, ui.ctx());
     app.update_preview(ui.ctx());
 
@@ -212,6 +213,9 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                             }
                         }
                     });
+                if app.is_loading() {
+                    ui.spinner();
+                }
                 ui.weak(format!("{} 项", app.visible.len()));
             });
         });
@@ -385,11 +389,15 @@ fn file_list(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         if app.visible.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.weak(if app.entries.is_empty() {
-                    "空目录"
+                if app.is_loading() {
+                    ui.spinner();
                 } else {
-                    "无匹配项"
-                });
+                    ui.weak(if app.entries.is_empty() {
+                        "空目录"
+                    } else {
+                        "无匹配项"
+                    });
+                }
             });
             return;
         }
