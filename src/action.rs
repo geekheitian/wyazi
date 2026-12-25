@@ -66,4 +66,6 @@ pub enum Action {
     RemoveBookmark(PathBuf),
     SetPickerFocus(bool),
     ClearPickerScroll,
+    ToggleMarkdownSource,
+    SelectPreviewSheet(usize),
 }

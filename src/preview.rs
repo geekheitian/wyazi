@@ -6,6 +6,10 @@ use image::ImageDecoder;
 
 use crate::archive;
 use crate::fs_util::{self, Entry, Kind};
+use crate::markdown::{MarkdownDoc, parse_markdown};
+use crate::office::{
+    self, OfficeDocument, OfficeKind, OfficeSlides, OfficeSpreadsheet,
+};
 
 const MAX_TEXT: u64 = 512 * 1024;
 const MAX_IMAGE: u64 = 32 * 1024 * 1024;
@@ -39,6 +43,14 @@ pub enum PreviewData {
         language: &'static str,
         encoding: &'static str,
     },
+    Markdown {
+        doc: MarkdownDoc,
+        raw: String,
+        encoding: &'static str,
+    },
+    Document(OfficeDocument),
+    Spreadsheet(OfficeSpreadsheet),
+    Slides(OfficeSlides),
     Image {
         width: usize,
         height: usize,
@@ -74,6 +86,14 @@ pub enum Preview {
         language: &'static str,
         encoding: &'static str,
     },
+    Markdown {
+        doc: MarkdownDoc,
+        raw: String,
+        encoding: &'static str,
+    },
+    Document(OfficeDocument),
+    Spreadsheet(OfficeSpreadsheet),
+    Slides(OfficeSlides),
     Image {
         texture: egui::TextureHandle,
         orig_width: u32,
@@ -121,6 +141,12 @@ impl Preview {
                 language,
                 encoding,
             },
+            PreviewData::Markdown { doc, raw, encoding } => {
+                Preview::Markdown { doc, raw, encoding }
+            }
+            PreviewData::Document(doc) => Preview::Document(doc),
+            PreviewData::Spreadsheet(book) => Preview::Spreadsheet(book),
+            PreviewData::Slides(deck) => Preview::Slides(deck),
             PreviewData::Image {
                 width,
                 height,
@@ -297,6 +323,38 @@ pub fn preview_archive_entry(
             Err(err) => PreviewData::Error(err.to_string()),
         };
     }
+    if is_markdown(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            MAX_TEXT,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => {
+                preview_markdown_bytes(&bytes, entry.size)
+            }
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
+    if let Some(kind) = office::detect_office_kind(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            office::MAX_OFFICE_FILE,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => {
+                load_office_bytes(&entry.path, kind, &bytes)
+            }
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
     match archive::read_archive_file_bounded(archive_path, &inner, MAX_TEXT) {
         Ok(archive::BoundedRead::Bytes(bytes)) => {
             preview_text_bytes(&entry.path, &bytes, entry.size)
@@ -325,6 +383,146 @@ fn preview_text_bytes(path: &Path, bytes: &[u8], reported_size: u64) -> PreviewD
         language: language_for(path),
         encoding,
     }
+}
+
+fn preview_markdown_bytes(
+    bytes: &[u8],
+    reported_size: u64,
+) -> PreviewData {
+    let size = reported_size.max(bytes.len() as u64);
+    let Some((raw, encoding)) = decode_text_bytes(bytes) else {
+        return PreviewData::Binary { size };
+    };
+    if exceeds_layout_limits(&raw) {
+        return PreviewData::TooLarge {
+            size: reported_size.max(raw.len() as u64),
+            reason: "单行过长或行数过多",
+        };
+    }
+    let doc = parse_markdown(&raw);
+    PreviewData::Markdown { doc, raw, encoding }
+}
+
+pub struct MarkdownPreviewer;
+
+impl Previewer for MarkdownPreviewer {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
+        if entry.is_dir() || !is_markdown(&entry.path) {
+            return None;
+        }
+        if entry.size > MAX_TEXT {
+            return Some(PreviewData::TooLarge {
+                size: entry.size,
+                reason: "文件过大",
+            });
+        }
+        let file = match std::fs::File::open(&entry.path) {
+            Ok(file) => file,
+            Err(err) => return Some(PreviewData::Error(err.to_string())),
+        };
+        let mut bytes = Vec::new();
+        if let Err(err) = file.take(MAX_TEXT + 1).read_to_end(&mut bytes) {
+            return Some(PreviewData::Error(err.to_string()));
+        }
+        if bytes.len() as u64 > MAX_TEXT {
+            return Some(PreviewData::TooLarge {
+                size: entry.size.max(bytes.len() as u64),
+                reason: "文件过大",
+            });
+        }
+        Some(preview_markdown_bytes(&bytes, entry.size))
+    }
+}
+
+pub struct OfficePreviewer;
+
+impl Previewer for OfficePreviewer {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
+        if entry.is_dir() {
+            return None;
+        }
+        let kind = office::detect_office_kind(&entry.path)?;
+        if entry.size > office::MAX_OFFICE_FILE {
+            return Some(PreviewData::TooLarge {
+                size: entry.size,
+                reason: "文件过大",
+            });
+        }
+        Some(load_office_file(&entry.path, kind, entry.size))
+    }
+}
+
+fn load_office_file(
+    path: &Path,
+    kind: OfficeKind,
+    reported_size: u64,
+) -> PreviewData {
+    if kind == OfficeKind::Spreadsheet {
+        let actual_size = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .unwrap_or(reported_size);
+        let size = actual_size.max(reported_size);
+        if size > office::MAX_OFFICE_FILE {
+            return PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            };
+        }
+        return match office::parse_spreadsheet_path(path) {
+            Ok(book) => PreviewData::Spreadsheet(book),
+            Err(err) if err.contains("过大") => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err),
+        };
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => return PreviewData::Error(err.to_string()),
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file
+        .take(office::MAX_OFFICE_FILE + 1)
+        .read_to_end(&mut bytes)
+    {
+        return PreviewData::Error(err.to_string());
+    }
+    if bytes.len() as u64 > office::MAX_OFFICE_FILE {
+        return PreviewData::TooLarge {
+            size: reported_size.max(bytes.len() as u64),
+            reason: "文件过大",
+        };
+    }
+    load_office_bytes(path, kind, &bytes)
+}
+
+fn load_office_bytes(
+    path: &Path,
+    kind: OfficeKind,
+    bytes: &[u8],
+) -> PreviewData {
+    match kind {
+        OfficeKind::Docx => match office::parse_docx(Cursor::new(bytes)) {
+            Ok(doc) => PreviewData::Document(doc),
+            Err(err) => PreviewData::Error(err),
+        },
+        OfficeKind::Spreadsheet => {
+            let ext = ext(path);
+            match office::parse_spreadsheet_bytes(&ext, bytes) {
+                Ok(book) => PreviewData::Spreadsheet(book),
+                Err(err) => PreviewData::Error(err),
+            }
+        }
+        OfficeKind::Pptx => match office::parse_pptx(Cursor::new(bytes)) {
+            Ok(deck) => PreviewData::Slides(deck),
+            Err(err) => PreviewData::Error(err),
+        },
+    }
+}
+
+fn is_markdown(path: &Path) -> bool {
+    matches!(ext(path).as_str(), "md" | "markdown")
 }
 
 fn classify_kind(path: &Path, meta: Option<&std::fs::Metadata>) -> Kind {
@@ -445,6 +643,8 @@ impl PreviewPipeline {
             Box::new(DirPreviewer),
             Box::new(ArchivePreviewer),
             Box::new(ImagePreviewer),
+            Box::new(MarkdownPreviewer),
+            Box::new(OfficePreviewer),
             Box::new(TextPreviewer),
         ])
     }
@@ -1196,6 +1396,177 @@ mod tests {
         ) {
             PreviewData::Binary { size } => assert_eq!(size, 4),
             _ => panic!("expected binary preview"),
+        }
+    }
+
+    #[test]
+    fn pipeline_previews_markdown_and_gbk_markdown() {
+        let tmp = TempDir::new();
+        let utf8_path = tmp.path().join("notes.md");
+        fs::write(&utf8_path, "# 标题\n\n正文 **加粗**\n").unwrap();
+        let pipeline = PreviewPipeline::default_pipeline();
+        match pipeline.preview(&file_entry(&utf8_path), false) {
+            Some(PreviewData::Markdown { doc, raw, encoding }) => {
+                assert_eq!(encoding, "UTF-8");
+                assert!(raw.contains("正文"));
+                assert_eq!(
+                    doc.blocks[0],
+                    crate::markdown::MarkdownBlock::Heading {
+                        level: 1,
+                        spans: vec![crate::markdown::InlineSpan::Text(
+                            "标题".to_owned()
+                        )],
+                    }
+                );
+                assert!(matches!(
+                    &doc.blocks[1],
+                    crate::markdown::MarkdownBlock::Paragraph(spans)
+                        if spans.contains(&crate::markdown::InlineSpan::Strong(
+                            "加粗".to_owned()
+                        ))
+                ));
+            }
+            _ => panic!("expected utf-8 markdown preview"),
+        }
+
+        let gbk_path = tmp.path().join("legacy.MARKDOWN");
+        let (encoded, _, had_errors) =
+            encoding_rs::GBK.encode("# 标题\n\n正文 **加粗**\n");
+        assert!(!had_errors);
+        fs::write(&gbk_path, encoded.as_ref()).unwrap();
+        match pipeline.preview(&file_entry(&gbk_path), false) {
+            Some(PreviewData::Markdown { doc, raw, encoding }) => {
+                assert_eq!(encoding, "GB18030");
+                assert_eq!(raw, "# 标题\n\n正文 **加粗**\n");
+                assert_eq!(doc.blocks.len(), 2);
+            }
+            _ => panic!("expected gbk markdown preview"),
+        }
+    }
+
+    #[test]
+    fn pipeline_previews_office_documents() {
+        let tmp = TempDir::new();
+        let pipeline = PreviewPipeline::default_pipeline();
+
+        let docx_path = tmp.path().join("report.docx");
+        fs::write(&docx_path, crate::office::test_helpers::docx_fixture())
+            .unwrap();
+        match pipeline.preview(&file_entry(&docx_path), false) {
+            Some(PreviewData::Document(doc)) => {
+                assert!(!doc.truncated);
+                assert_eq!(doc.blocks.len(), 3);
+            }
+            _ => panic!("expected document preview"),
+        }
+
+        let pptx_path = tmp.path().join("deck.pptx");
+        fs::write(&pptx_path, crate::office::test_helpers::pptx_fixture())
+            .unwrap();
+        match pipeline.preview(&file_entry(&pptx_path), false) {
+            Some(PreviewData::Slides(deck)) => {
+                assert_eq!(deck.total_slides, 3);
+                let numbers: Vec<usize> =
+                    deck.slides.iter().map(|slide| slide.number).collect();
+                assert_eq!(numbers, vec![1, 2, 10]);
+            }
+            _ => panic!("expected slides preview"),
+        }
+
+        let xlsx_path = tmp.path().join("book.xlsx");
+        fs::write(&xlsx_path, crate::office::test_helpers::xlsx_fixture())
+            .unwrap();
+        match pipeline.preview(&file_entry(&xlsx_path), false) {
+            Some(PreviewData::Spreadsheet(book)) => {
+                assert_eq!(book.sheets.len(), 2);
+                assert_eq!(book.sheets[0].name, "Data");
+                assert_eq!(book.sheets[0].rows[1][1], "42");
+            }
+            _ => panic!("expected spreadsheet preview"),
+        }
+    }
+
+    #[test]
+    fn office_previewer_reports_too_large_without_reading() {
+        let tmp = TempDir::new();
+        let entry = Entry {
+            name: "huge.docx".to_owned(),
+            path: tmp.path().join("huge.docx"),
+            kind: Kind::File,
+            size: office::MAX_OFFICE_FILE + 1,
+            modified: None,
+            hidden: false,
+        };
+        match OfficePreviewer.preview(&entry, false) {
+            Some(PreviewData::TooLarge { size, reason }) => {
+                assert_eq!(size, office::MAX_OFFICE_FILE + 1);
+                assert_eq!(reason, "文件过大");
+            }
+            _ => panic!("expected too-large office preview"),
+        }
+    }
+
+    #[test]
+    fn preview_archive_entry_previews_markdown_and_office() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        let docx = crate::office::test_helpers::docx_fixture();
+        let pptx = crate::office::test_helpers::pptx_fixture();
+        let xlsx = crate::office::test_helpers::xlsx_fixture();
+        crate::archive::test_helpers::write_zip(
+            &zip_path,
+            &[
+                ("docs/readme.md", b"# Hi\n\n**bold**"),
+                ("docs/report.docx", docx.as_slice()),
+                ("docs/deck.pptx", pptx.as_slice()),
+                ("docs/book.xlsx", xlsx.as_slice()),
+            ],
+        );
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("readme.md", "docs/readme.md", Kind::File),
+            false,
+        ) {
+            PreviewData::Markdown { doc, raw, encoding } => {
+                assert_eq!(encoding, "UTF-8");
+                assert_eq!(raw, "# Hi\n\n**bold**");
+                assert_eq!(
+                    doc.blocks[0],
+                    crate::markdown::MarkdownBlock::Heading {
+                        level: 1,
+                        spans: vec![crate::markdown::InlineSpan::Text(
+                            "Hi".to_owned()
+                        )],
+                    }
+                );
+            }
+            _ => panic!("expected archive markdown preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("report.docx", "docs/report.docx", Kind::File),
+            false,
+        ) {
+            PreviewData::Document(doc) => assert_eq!(doc.blocks.len(), 3),
+            _ => panic!("expected archive docx preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("deck.pptx", "docs/deck.pptx", Kind::File),
+            false,
+        ) {
+            PreviewData::Slides(deck) => assert_eq!(deck.total_slides, 3),
+            _ => panic!("expected archive pptx preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("book.xlsx", "docs/book.xlsx", Kind::File),
+            false,
+        ) {
+            PreviewData::Spreadsheet(book) => {
+                assert_eq!(book.sheets.len(), 2)
+            }
+            _ => panic!("expected archive xlsx preview"),
         }
     }
 }

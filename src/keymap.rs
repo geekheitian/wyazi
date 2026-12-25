@@ -219,6 +219,7 @@ impl Keymap {
             Key::B if unmodified => Some(Action::OpenBookmarks),
             Key::B if plain && modifiers.shift => Some(Action::ToggleBookmark),
             Key::Z if unmodified => Some(Action::OpenHistory),
+            Key::M if unmodified => Some(Action::ToggleMarkdownSource),
             _ => None,
         }
     }
@@ -267,6 +268,7 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "open_bookmarks" => Action::OpenBookmarks,
         "toggle_bookmark" => Action::ToggleBookmark,
         "open_history" => Action::OpenHistory,
+        "toggle_markdown_source" => Action::ToggleMarkdownSource,
         _ => return None,
     })
 }
@@ -309,6 +311,7 @@ pub fn action_name(action: &Action) -> Option<&'static str> {
         Action::OpenBookmarks => "open_bookmarks",
         Action::ToggleBookmark => "toggle_bookmark",
         Action::OpenHistory => "open_history",
+        Action::ToggleMarkdownSource => "toggle_markdown_source",
         _ => return None,
     })
 }
@@ -746,6 +749,35 @@ mod tests {
         assert_eq!(
             action_name(&Action::ExtractArchive),
             Some("extract_archive")
+        );
+    }
+
+    #[test]
+    fn markdown_source_toggle_default_and_config_override() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::M, Modifiers::NONE, 5),
+            Some(Action::ToggleMarkdownSource)
+        );
+        assert_eq!(map.resolve(Key::M, Modifiers::CTRL, 5), None);
+        assert_eq!(map.resolve(Key::M, Modifiers::ALT, 5), None);
+        assert_eq!(map.resolve(Key::M, Modifiers::SHIFT, 5), None);
+
+        let mut keys = BTreeMap::new();
+        keys.insert("toggle_markdown_source".to_owned(), "q".to_owned());
+        let mut map = Keymap::with_keys(&keys);
+        assert_eq!(
+            map.resolve(Key::Q, Modifiers::NONE, 5),
+            Some(Action::ToggleMarkdownSource)
+        );
+        assert_eq!(map.resolve(Key::M, Modifiers::NONE, 5), None);
+        assert_eq!(
+            action_from_name("toggle_markdown_source"),
+            Some(Action::ToggleMarkdownSource)
+        );
+        assert_eq!(
+            action_name(&Action::ToggleMarkdownSource),
+            Some("toggle_markdown_source")
         );
     }
 }

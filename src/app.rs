@@ -128,6 +128,8 @@ pub struct App {
     pub preview: Option<Preview>,
     pub preview_path: Option<PathBuf>,
     pub preview_key: Option<PreviewKey>,
+    pub markdown_source_mode: bool,
+    pub preview_sheet: usize,
     pub preview_req_id: u64,
     pub pending_preview: Option<PendingPreview>,
     pub preview_cache: PreviewCache,
@@ -247,6 +249,8 @@ impl App {
             preview: None,
             preview_path: None,
             preview_key: None,
+            markdown_source_mode: false,
+            preview_sheet: 0,
             preview_req_id: 0,
             pending_preview: None,
             preview_cache: PreviewCache::new(PREVIEW_CACHE_CAPACITY),
@@ -858,6 +862,7 @@ impl App {
             .with_archive(archive_source.as_deref());
         if self.preview_key.as_ref() != Some(&key) {
             self.preview_key = Some(key.clone());
+            self.preview_sheet = 0;
             self.preview_req_id = self.preview_req_id.wrapping_add(1);
             self.pending_preview = None;
             if let Some(cached) = self.preview_cache.get(&key) {
@@ -1718,6 +1723,12 @@ impl App {
             }
             Action::ClearPickerScroll => {
                 self.picker_scroll_to_selected = false;
+            }
+            Action::ToggleMarkdownSource => {
+                self.markdown_source_mode = !self.markdown_source_mode;
+            }
+            Action::SelectPreviewSheet(index) => {
+                self.preview_sheet = index;
             }
         }
     }
@@ -3227,5 +3238,58 @@ mod tests {
         let names: Vec<&str> =
             app.active_tab().entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["dir", "top.txt"]);
+    }
+
+    #[test]
+    fn toggle_markdown_source_action_and_key_flip_state() {
+        let (_tmp, mut app) = app_with_files(1);
+        assert!(!app.markdown_source_mode);
+        app.dispatch(Action::ToggleMarkdownSource);
+        assert!(app.markdown_source_mode);
+        app.handle_key(egui::Key::M, egui::Modifiers::NONE);
+        assert!(!app.markdown_source_mode);
+        app.handle_key(egui::Key::M, egui::Modifiers::NONE);
+        assert!(app.markdown_source_mode);
+    }
+
+    #[test]
+    fn config_keys_override_toggle_markdown_source() {
+        let tmp = TempDir::new();
+        let work = tmp.path().join("work");
+        let data = tmp.path().join("cfg");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            data.join("wyazi.toml"),
+            "[keys]\ntoggle_markdown_source = \"q\"\n",
+        )
+        .unwrap();
+        let mut app = App::with_storage(work, Some(data));
+        assert!(!app.markdown_source_mode);
+        app.handle_key(egui::Key::M, egui::Modifiers::NONE);
+        assert!(!app.markdown_source_mode);
+        app.handle_key(egui::Key::Q, egui::Modifiers::NONE);
+        assert!(app.markdown_source_mode);
+    }
+
+    #[test]
+    fn select_preview_sheet_updates_and_resets_on_selection_change() {
+        let tmp = TempDir::new();
+        let fixture = crate::office::test_helpers::xlsx_fixture();
+        fs::write(tmp.path().join("a.xlsx"), &fixture).unwrap();
+        fs::write(tmp.path().join("b.xlsx"), &fixture).unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        let ctx = egui::Context::default();
+
+        select_entry_named(&mut app, "a.xlsx");
+        wait_for_preview(&mut app, &ctx);
+        assert!(matches!(app.preview, Some(Preview::Spreadsheet(_))));
+        assert_eq!(app.preview_sheet, 0);
+        app.dispatch(Action::SelectPreviewSheet(1));
+        assert_eq!(app.preview_sheet, 1);
+
+        select_entry_named(&mut app, "b.xlsx");
+        wait_for_preview(&mut app, &ctx);
+        assert_eq!(app.preview_sheet, 0);
     }
 }

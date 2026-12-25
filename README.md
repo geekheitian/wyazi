@@ -18,6 +18,13 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 - Preview: syntax-highlighted text (UTF-8, GBK/GB18030, and UTF-16 with BOM),
   directory child list preview with hidden-file awareness, EXIF-oriented image
   previews downsampled in the background, binary/large-file fallbacks
+- Markdown preview: rendered view (headings, inline styles, lists/task lists,
+  quotes, code blocks, tables) with instant `m` toggle to raw source, including
+  UTF-8/GBK/UTF-16 Markdown files and Markdown inside archives
+- Lightweight pure-Rust Office preview: `.docx` headings/paragraphs/tables,
+  `.xlsx`/`.xls`/`.ods` sheet tabs with a bounded tabular grid, and `.pptx`
+  slides with ordered text extraction; also works for Office files inside
+  `.zip`/`.tar` archives
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
   - Multi-select (`Space`, `v` range select, `Ctrl/Cmd+a` toggle-all) for batch
     copy, move, and recycle-bin delete
@@ -70,6 +77,7 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `Ctrl/Cmd+1..9` | switch to tab 1..9 |
 | `b` / `B` | open bookmarks / toggle bookmark for current directory |
 | `z` | directory history quick jump |
+| `m` | toggle Markdown rendered / source preview |
 
 Mouse: click to select, double-click to open, right-click for the built-in
 context menu.
@@ -99,6 +107,7 @@ cut = "x"
 paste = "p"
 undo = "u"
 extract_archive = "e"
+toggle_markdown_source = "m"
 ```
 
 Key values support single keys such as `j`, `G`, `Space`, `\` and modifier
@@ -172,5 +181,4 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Markdown rendering and lightweight Office preview (docx/xlsx/pptx)
 - Native drag and drop, PDF preview, and multimedia previews (v0.4 roadmap)

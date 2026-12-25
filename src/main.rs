@@ -8,6 +8,8 @@ mod config;
 mod fs_util;
 mod history;
 mod keymap;
+mod markdown;
+mod office;
 mod preview;
 mod sys_clipboard;
 mod tab;

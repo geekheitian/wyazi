@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, Key, Sense};
 
 use crate::action::Action;
@@ -8,6 +9,11 @@ use crate::archive;
 use crate::config::ThemeMode;
 use crate::fs_util::{self, Kind};
 use crate::history;
+use crate::markdown::{InlineSpan, MAX_MD_BLOCKS, MarkdownBlock, MarkdownDoc};
+use crate::office::{
+    DocBlock, MAX_SHEETS, MAX_SHEET_COLS, MAX_SHEET_ROWS, OfficeDocument,
+    OfficeSlides, OfficeSpreadsheet,
+};
 use crate::preview::{
     DirPreviewItem, MAX_DIR_PREVIEW_ITEMS, MAX_DIR_SCAN, Preview,
 };
@@ -124,6 +130,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     preview_panel(
         app,
         ui,
+        &mut actions,
         content_width,
         &palette,
         font_size,
@@ -840,6 +847,7 @@ fn parent_panel(
 fn preview_panel(
     app: &App,
     ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
     content_width: f32,
     palette: &ThemePalette,
     font_size: f32,
@@ -867,6 +875,11 @@ fn preview_panel(
                     {
                         ui.weak(format!("[{encoding}]"));
                     }
+                    Some(Preview::Markdown { encoding, .. })
+                        if *encoding != "UTF-8" =>
+                    {
+                        ui.weak(format!("[{encoding}]"));
+                    }
                     Some(Preview::Image {
                         orig_width,
                         orig_height,
@@ -874,7 +887,37 @@ fn preview_panel(
                     }) => {
                         ui.weak(format!("{orig_width} × {orig_height}"));
                     }
+                    Some(Preview::Document(_)) => {
+                        ui.weak("[DOCX]");
+                    }
+                    Some(Preview::Spreadsheet(book)) => {
+                        ui.weak(format!(
+                            "[表格 · {} 个工作表]",
+                            book.sheets.len()
+                        ));
+                    }
+                    Some(Preview::Slides(deck)) => {
+                        ui.weak(format!(
+                            "[PPTX · {} 页]",
+                            deck.total_slides
+                        ));
+                    }
                     _ => {}
+                }
+                if matches!(app.preview, Some(Preview::Markdown { .. })) {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let label = if app.markdown_source_mode {
+                                "渲染 (m)"
+                            } else {
+                                "源码 (m)"
+                            };
+                            if ui.small_button(label).clicked() {
+                                actions.push(Action::ToggleMarkdownSource);
+                            }
+                        },
+                    );
                 }
             });
             ui.separator();
@@ -960,6 +1003,36 @@ fn preview_panel(
                             );
                         });
                 }
+                Some(Preview::Markdown { doc, raw, .. }) => {
+                    if app.markdown_source_mode {
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let theme = palette.code_theme(font_size);
+                                egui_extras::syntax_highlighting::code_view_ui(
+                                    ui, &theme, raw, "md",
+                                );
+                            });
+                    } else {
+                        render_markdown_doc(ui, doc, palette, font_size);
+                    }
+                }
+                Some(Preview::Document(doc)) => {
+                    render_document_ui(ui, doc, palette, font_size);
+                }
+                Some(Preview::Spreadsheet(book)) => {
+                    render_spreadsheet_ui(
+                        ui,
+                        book,
+                        app.preview_sheet,
+                        actions,
+                        palette,
+                        font_size,
+                    );
+                }
+                Some(Preview::Slides(deck)) => {
+                    render_slides_ui(ui, deck, palette, font_size);
+                }
                 Some(Preview::Image { texture, .. }) => {
                     let avail = ui.available_size();
                     let tex_size = texture.resolution_vec2();
@@ -987,6 +1060,619 @@ fn preview_panel(
                 Some(Preview::Error(message)) => {
                     ui.colored_label(palette.status_error_color, message);
                 }
+            }
+        });
+}
+
+fn map_code_language(language: &str) -> &'static str {
+    let tag = language
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match tag.as_str() {
+        "rust" => "rs",
+        "python" => "py",
+        "javascript" => "js",
+        "typescript" => "ts",
+        "shell" | "bash" | "zsh" => "sh",
+        "c++" => "cpp",
+        "yml" => "yaml",
+        "markdown" => "md",
+        "rs" => "rs",
+        "py" => "py",
+        "js" => "js",
+        "ts" => "ts",
+        "tsx" => "tsx",
+        "json" => "json",
+        "toml" => "toml",
+        "md" => "md",
+        "c" => "c",
+        "cpp" => "cpp",
+        "go" => "go",
+        "java" => "java",
+        "sh" => "sh",
+        "css" => "css",
+        "html" => "html",
+        "xml" => "xml",
+        "yaml" => "yaml",
+        "sql" => "sql",
+        "ps1" => "ps1",
+        "lua" => "lua",
+        _ => "txt",
+    }
+}
+
+fn markdown_heading_size(level: u8, font_size: f32) -> f32 {
+    let scale = match level {
+        1 => 1.7,
+        2 => 1.5,
+        3 => 1.35,
+        4 => 1.2,
+        5 => 1.1,
+        _ => 1.0,
+    };
+    font_size * scale
+}
+
+fn render_inline_spans(
+    ui: &mut egui::Ui,
+    spans: &[InlineSpan],
+    palette: &ThemePalette,
+    font_size: f32,
+    base_color: Color32,
+    bold_base: bool,
+    italic_base: bool,
+) -> egui::Response {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(80.0);
+    let strong_color = if bold_base {
+        base_color
+    } else {
+        ui.visuals().strong_text_color()
+    };
+    let mut link_urls = Vec::new();
+    for span in spans {
+        match span {
+            InlineSpan::Text(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: base_color,
+                        italics: italic_base,
+                        ..TextFormat::default()
+                    },
+                );
+            }
+            InlineSpan::Strong(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: strong_color,
+                        italics: italic_base,
+                        ..TextFormat::default()
+                    },
+                );
+            }
+            InlineSpan::Emphasis(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: base_color,
+                        italics: true,
+                        ..TextFormat::default()
+                    },
+                );
+            }
+            InlineSpan::Strikethrough(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: base_color,
+                        italics: italic_base,
+                        strikethrough: egui::Stroke::new(1.0, base_color),
+                        ..TextFormat::default()
+                    },
+                );
+            }
+            InlineSpan::Code(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::monospace(font_size * 0.95),
+                        color: base_color,
+                        background: palette.md_code_bg,
+                        ..TextFormat::default()
+                    },
+                );
+            }
+            InlineSpan::Link { text, url } => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: palette.md_link_color,
+                        underline: egui::Stroke::new(
+                            1.0,
+                            palette.md_link_color,
+                        ),
+                        ..TextFormat::default()
+                    },
+                );
+                link_urls.push(url.as_str());
+            }
+        }
+    }
+    if job.text.is_empty() {
+        return ui.label("");
+    }
+    let response = ui.add(egui::Label::new(job).wrap());
+    if link_urls.is_empty() {
+        response
+    } else {
+        response.on_hover_text(link_urls.join("\n"))
+    }
+}
+
+fn render_markdown_table(
+    ui: &mut egui::Ui,
+    headers: &[String],
+    rows: &[Vec<String>],
+    table_index: usize,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    let columns = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if columns == 0 {
+        return;
+    }
+    egui::ScrollArea::horizontal()
+        .id_salt(("md_table_scroll", table_index))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new(("md_table_grid", table_index))
+                .striped(true)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for column in 0..columns {
+                        let text = headers
+                            .get(column)
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        egui::Frame::new()
+                            .fill(palette.table_header_bg)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .size(font_size)
+                                        .strong(),
+                                );
+                            });
+                    }
+                    ui.end_row();
+                    for row in rows {
+                        for column in 0..columns {
+                            let text = row
+                                .get(column)
+                                .map(String::as_str)
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(text).size(font_size),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    ui.add_space(4.0);
+}
+
+fn render_markdown_doc(
+    ui: &mut egui::Ui,
+    doc: &MarkdownDoc,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (index, block) in doc.blocks.iter().enumerate() {
+                match block {
+                    MarkdownBlock::Heading { level, spans } => {
+                        let size = markdown_heading_size(*level, font_size);
+                        let _ = render_inline_spans(
+                            ui,
+                            spans,
+                            palette,
+                            size,
+                            palette.md_heading_color,
+                            true,
+                            false,
+                        );
+                        if *level <= 2 {
+                            ui.separator();
+                        } else {
+                            ui.add_space(2.0);
+                        }
+                    }
+                    MarkdownBlock::Paragraph(spans) => {
+                        let color = ui.visuals().text_color();
+                        let _ = render_inline_spans(
+                            ui, spans, palette, font_size, color, false,
+                            false,
+                        );
+                        ui.add_space(4.0);
+                    }
+                    MarkdownBlock::Quote(spans) => {
+                        let weak = ui.visuals().weak_text_color();
+                        let frame = egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                let _ = render_inline_spans(
+                                    ui, spans, palette, font_size, weak,
+                                    false, true,
+                                );
+                            });
+                        let rect = frame.response.rect;
+                        let bar = egui::Rect::from_min_max(
+                            rect.left_top(),
+                            egui::pos2(rect.left() + 3.0, rect.bottom()),
+                        );
+                        ui.painter().rect_filled(
+                            bar,
+                            1.0,
+                            palette.md_quote_bar,
+                        );
+                        ui.add_space(4.0);
+                    }
+                    MarkdownBlock::CodeBlock { language, code } => {
+                        let lang = map_code_language(language);
+                        let theme = palette.code_theme(font_size);
+                        egui::Frame::new()
+                            .fill(palette.md_code_bg)
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                palette.table_border,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt(("md_code", index))
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        egui_extras::syntax_highlighting::code_view_ui(
+                                            ui, &theme, code, lang,
+                                        );
+                                    });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    MarkdownBlock::ListItem {
+                        ordered,
+                        index: item_index,
+                        depth,
+                        checked,
+                        spans,
+                    } => {
+                        let indent = *depth as f32 * 16.0;
+                        ui.horizontal(|ui| {
+                            ui.add_space(indent);
+                            let prefix = match checked {
+                                Some(true) => "☑ ".to_owned(),
+                                Some(false) => "☐ ".to_owned(),
+                                None if *ordered => {
+                                    format!("{item_index}. ")
+                                }
+                                None => "• ".to_owned(),
+                            };
+                            ui.label(prefix);
+                            ui.vertical(|ui| {
+                                let color = ui.visuals().text_color();
+                                let _ = render_inline_spans(
+                                    ui, spans, palette, font_size, color,
+                                    false, false,
+                                );
+                            });
+                        });
+                    }
+                    MarkdownBlock::Table { headers, rows } => {
+                        render_markdown_table(
+                            ui, headers, rows, index, palette, font_size,
+                        );
+                    }
+                    MarkdownBlock::Rule => {
+                        ui.separator();
+                    }
+                }
+            }
+            if doc.truncated {
+                ui.weak(format!(
+                    "… 文档过长，仅渲染前 {MAX_MD_BLOCKS} 块（可切换源码查看）"
+                ));
+            }
+        });
+}
+
+fn render_office_table(
+    ui: &mut egui::Ui,
+    rows: &[Vec<String>],
+    table_index: usize,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return;
+    }
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, palette.table_border))
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("docx_table_scroll", table_index))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new(("docx_table_grid", table_index))
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            for (row_index, row) in rows.iter().enumerate() {
+                                for column in 0..columns {
+                                    let text = row
+                                        .get(column)
+                                        .map(String::as_str)
+                                        .unwrap_or_default();
+                                    if row_index == 0 {
+                                        egui::Frame::new()
+                                            .fill(palette.table_header_bg)
+                                            .inner_margin(
+                                                egui::Margin::symmetric(6, 3),
+                                            )
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(text)
+                                                        .size(font_size)
+                                                        .strong(),
+                                                );
+                                            });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .size(font_size),
+                                        );
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    ui.add_space(4.0);
+}
+
+fn render_document_ui(
+    ui: &mut egui::Ui,
+    doc: &OfficeDocument,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    if doc.blocks.is_empty() {
+        ui.weak("文档无文本内容");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (index, block) in doc.blocks.iter().enumerate() {
+                match block {
+                    DocBlock::Heading { level, text } => {
+                        let size = markdown_heading_size(*level, font_size);
+                        ui.label(
+                            egui::RichText::new(text)
+                                .size(size)
+                                .color(palette.md_heading_color)
+                                .strong(),
+                        );
+                        if *level <= 2 {
+                            ui.separator();
+                        } else {
+                            ui.add_space(2.0);
+                        }
+                    }
+                    DocBlock::Paragraph(text) => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).size(font_size),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    DocBlock::Table(rows) => {
+                        render_office_table(
+                            ui, rows, index, palette, font_size,
+                        );
+                    }
+                }
+            }
+            if doc.truncated {
+                ui.weak("… 文档内容过长，已截断");
+            }
+        });
+}
+
+fn column_label(index: usize) -> String {
+    let mut column = index + 1;
+    let mut letters = String::new();
+    while column > 0 {
+        let rem = (column - 1) % 26;
+        letters.insert(0, (b'A' + rem as u8) as char);
+        column = (column - 1) / 26;
+    }
+    letters
+}
+
+fn render_spreadsheet_ui(
+    ui: &mut egui::Ui,
+    book: &OfficeSpreadsheet,
+    selected_sheet: usize,
+    actions: &mut Vec<Action>,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    let active_index = selected_sheet
+        .min(book.sheets.len().saturating_sub(1));
+    if book.sheets.len() > 1 {
+        egui::ScrollArea::horizontal()
+            .id_salt("sheet_tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, sheet) in book.sheets.iter().enumerate() {
+                        if ui
+                            .selectable_label(index == active_index, &sheet.name)
+                            .clicked()
+                        {
+                            actions.push(Action::SelectPreviewSheet(index));
+                        }
+                    }
+                });
+            });
+        ui.add_space(2.0);
+    }
+    let Some(sheet) = book
+        .sheets
+        .get(active_index)
+        .or_else(|| book.sheets.first())
+    else {
+        ui.weak("没有工作表");
+        return;
+    };
+    let mut summary = format!(
+        "{} · {} 行 × {} 列",
+        sheet.name, sheet.total_rows, sheet.total_cols
+    );
+    if sheet.truncated {
+        summary.push_str(&format!(
+            "（仅展示前 {MAX_SHEET_ROWS} 行 × {MAX_SHEET_COLS} 列）"
+        ));
+    }
+    if book.truncated_sheets {
+        summary.push_str(&format!(" · 仅展示前 {MAX_SHEETS} 个工作表"));
+    }
+    ui.label(summary);
+    if sheet.rows.is_empty() {
+        ui.weak("空工作表");
+    } else {
+        let columns = sheet
+            .rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(sheet.total_cols.min(MAX_SHEET_COLS));
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new(("sheet_grid", active_index, &sheet.name))
+                    .striped(true)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(palette.table_header_bg)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.weak("#");
+                            });
+                        for column in 0..columns {
+                            egui::Frame::new()
+                                .fill(palette.table_header_bg)
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(column_label(column))
+                                            .size(font_size)
+                                            .strong(),
+                                    );
+                                });
+                        }
+                        ui.end_row();
+                        for (row_index, row) in
+                            sheet.rows.iter().enumerate()
+                        {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.weak((row_index + 1).to_string());
+                                });
+                            for column in 0..columns {
+                                let text = row
+                                    .get(column)
+                                    .map(String::as_str)
+                                    .unwrap_or_default();
+                                ui.label(
+                                    egui::RichText::new(text).size(font_size),
+                                );
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+}
+
+fn render_slides_ui(
+    ui: &mut egui::Ui,
+    deck: &OfficeSlides,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    if deck.slides.is_empty() {
+        ui.weak("幻灯片无文本内容");
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for slide in &deck.slides {
+                egui::Frame::new()
+                    .fill(palette.card_bg)
+                    .stroke(egui::Stroke::new(1.0, palette.table_border))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(8))
+                    .outer_margin(egui::Margin::symmetric(0, 3))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.strong(format!("第 {} 页", slide.number));
+                        if slide.lines.is_empty() {
+                            ui.weak("（本页无文本）");
+                        }
+                        for line in &slide.lines {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line)
+                                        .size(font_size),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
+            if deck.truncated {
+                ui.weak("… 幻灯片内容过长，已截断");
             }
         });
 }

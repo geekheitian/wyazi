@@ -20,6 +20,13 @@ pub struct ThemePalette {
     pub status_color: Color32,
     pub status_error_color: Color32,
     pub badge_color: Color32,
+    pub md_heading_color: Color32,
+    pub md_link_color: Color32,
+    pub md_code_bg: Color32,
+    pub md_quote_bar: Color32,
+    pub table_header_bg: Color32,
+    pub table_border: Color32,
+    pub card_bg: Color32,
 }
 
 impl ThemePalette {
@@ -47,6 +54,13 @@ impl ThemePalette {
             status_color: Color32::from_rgb(140, 140, 150),
             status_error_color: Color32::from_rgb(235, 110, 110),
             badge_color: Color32::from_rgb(230, 185, 75),
+            md_heading_color: Color32::from_rgb(130, 190, 255),
+            md_link_color: Color32::from_rgb(120, 170, 255),
+            md_code_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            md_quote_bar: Color32::from_rgb(88, 132, 184),
+            table_header_bg: Color32::from_rgb(48, 56, 68),
+            table_border: Color32::from_rgb(72, 80, 92),
+            card_bg: Color32::from_rgb(40, 44, 52),
         }
     }
 
@@ -67,6 +81,13 @@ impl ThemePalette {
             status_color: Color32::from_rgb(95, 100, 110),
             status_error_color: Color32::from_rgb(190, 50, 50),
             badge_color: Color32::from_rgb(170, 115, 10),
+            md_heading_color: Color32::from_rgb(30, 85, 150),
+            md_link_color: Color32::from_rgb(25, 95, 180),
+            md_code_bg: Color32::from_rgba_unmultiplied(40, 50, 70, 16),
+            md_quote_bar: Color32::from_rgb(140, 160, 185),
+            table_header_bg: Color32::from_rgb(232, 238, 246),
+            table_border: Color32::from_rgb(200, 208, 220),
+            card_bg: Color32::from_rgb(245, 247, 250),
         }
     }
 
