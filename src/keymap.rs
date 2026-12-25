@@ -63,8 +63,17 @@ impl Keymap {
             Key::P if unmodified => Some(Action::Paste),
             Key::D if unmodified => Some(Action::RequestDelete),
             Key::R if unmodified => Some(Action::StartRename),
+            Key::A if ctrl && !modifiers.alt => Some(Action::SelectAll),
             Key::A if plain && modifiers.shift => Some(Action::StartNew { dir: true }),
             Key::A if unmodified => Some(Action::StartNew { dir: false }),
+            Key::Space if unmodified => Some(Action::ToggleMark),
+            Key::V if unmodified => Some(Action::ToggleVisualSelect),
+            Key::C if unmodified => Some(Action::CopyPath { name_only: false }),
+            Key::C if plain && modifiers.shift => {
+                Some(Action::CopyPath { name_only: true })
+            }
+            Key::T if plain && modifiers.shift => Some(Action::OpenTerminal(None)),
+            Key::E if plain && modifiers.shift => Some(Action::RevealInSystem(None)),
             Key::Period if plain => Some(Action::ToggleHidden),
             Key::Backslash if plain => Some(Action::ToggleThreePane),
             Key::Slash if plain => Some(Action::OpenFilter),
@@ -142,6 +151,58 @@ mod tests {
         );
         assert_eq!(map.resolve(Key::Backslash, Modifiers::COMMAND, 5), None);
         assert_eq!(map.resolve(Key::Backslash, Modifiers::ALT, 5), None);
+    }
+
+    #[test]
+    fn mark_visual_and_select_all_shortcuts() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::Space, Modifiers::NONE, 5),
+            Some(Action::ToggleMark)
+        );
+        assert_eq!(
+            map.resolve(Key::V, Modifiers::NONE, 5),
+            Some(Action::ToggleVisualSelect)
+        );
+        assert_eq!(
+            map.resolve(Key::A, Modifiers::CTRL, 5),
+            Some(Action::SelectAll)
+        );
+        assert_eq!(
+            map.resolve(Key::A, Modifiers::COMMAND, 5),
+            Some(Action::SelectAll)
+        );
+        assert_eq!(
+            map.resolve(Key::A, Modifiers::NONE, 5),
+            Some(Action::StartNew { dir: false })
+        );
+        assert_eq!(
+            map.resolve(Key::Space, Modifiers::SHIFT, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn developer_bridge_shortcuts() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::C, Modifiers::NONE, 5),
+            Some(Action::CopyPath { name_only: false })
+        );
+        assert_eq!(
+            map.resolve(Key::C, Modifiers::SHIFT, 5),
+            Some(Action::CopyPath { name_only: true })
+        );
+        assert_eq!(
+            map.resolve(Key::T, Modifiers::SHIFT, 5),
+            Some(Action::OpenTerminal(None))
+        );
+        assert_eq!(
+            map.resolve(Key::E, Modifiers::SHIFT, 5),
+            Some(Action::RevealInSystem(None))
+        );
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), None);
+        assert_eq!(map.resolve(Key::E, Modifiers::NONE, 5), None);
     }
 
     #[test]

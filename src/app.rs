@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,9 @@ use crate::preview::{
 };
 use crate::tab::Tab;
 use crate::worker::{
-    DirRequest, DirResponse, DirTarget, DirWorker, PreviewRequest,
-    PreviewResponse, PreviewWorker,
+    DirRequest, DirResponse, DirTarget, DirWorker, FileOpEvent, FileOpKind,
+    FileOpRequest, FileOpWorker, PreviewRequest, PreviewResponse,
+    PreviewWorker,
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -36,9 +38,19 @@ pub struct Yank {
 
 #[derive(Clone)]
 pub struct DeleteConfirm {
-    pub path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
+    pub paths: Vec<PathBuf>,
+    pub sample_names: Vec<String>,
+    pub single_is_dir: bool,
+}
+
+pub struct ActiveFileOp {
+    pub task_id: u64,
+    pub label: String,
+    pub completed: usize,
+    pub total: usize,
+    pub current_name: String,
+    pub cancel: Arc<AtomicBool>,
+    pub cancelling: bool,
 }
 
 pub struct PendingPreview {
@@ -72,9 +84,13 @@ pub struct App {
     pub ime_composing: bool,
     pub page_step: isize,
     pub ctx: Option<egui::Context>,
+    pub active_file_op: Option<ActiveFileOp>,
     next_dir_req_id: u64,
+    next_task_id: u64,
+    active_file_op_paths: Vec<PathBuf>,
     dir_worker: DirWorker,
     preview_worker: PreviewWorker,
+    file_op_worker: FileOpWorker,
     _watcher: Option<RecommendedWatcher>,
     watched_dir: Option<PathBuf>,
     watch_rx: Option<Receiver<notify::Result<Event>>>,
@@ -122,11 +138,15 @@ impl App {
             ime_composing: false,
             page_step: 5,
             ctx: None,
+            active_file_op: None,
             next_dir_req_id: 0,
+            next_task_id: 0,
+            active_file_op_paths: Vec::new(),
             dir_worker: DirWorker::spawn(),
             preview_worker: PreviewWorker::spawn(Arc::new(
                 PreviewPipeline::default_pipeline(),
             )),
+            file_op_worker: FileOpWorker::spawn(),
             _watcher: None,
             watched_dir: None,
             watch_rx: None,
@@ -258,6 +278,9 @@ impl App {
         }
         while let Ok(response) = self.preview_worker.try_recv() {
             self.handle_preview_response(ctx, response);
+        }
+        while let Ok(event) = self.file_op_worker.try_recv() {
+            self.handle_file_op_event(event);
         }
         self.poll_watcher(Some(ctx));
     }
@@ -476,6 +499,7 @@ impl App {
         tab.filter = None;
         tab.scroll_to = None;
         tab.scroll_offset = None;
+        tab.clear_marks();
     }
 
     pub fn enter_selected(&mut self) {
@@ -512,92 +536,194 @@ impl App {
         self.reload();
     }
 
+    /// Targets for yank/delete: marked items in list order when any exist,
+    /// otherwise just the current selection.
+    pub fn operation_targets(&self) -> Vec<PathBuf> {
+        let tab = self.active_tab();
+        if !tab.marked.is_empty() {
+            return tab
+                .entries
+                .iter()
+                .filter(|entry| tab.marked.contains(&entry.path))
+                .map(|entry| entry.path.clone())
+                .collect();
+        }
+        self.selected_entry()
+            .map(|entry| vec![entry.path.clone()])
+            .unwrap_or_default()
+    }
+
     pub fn yank_selected(&mut self, cut: bool) {
-        let paths: Vec<PathBuf> = self
-            .selected_entry()
-            .map(|e| vec![e.path.clone()])
-            .unwrap_or_default();
+        let paths = self.operation_targets();
         if paths.is_empty() {
             return;
         }
+        let count = paths.len();
         self.yank = Some(Yank { paths, cut });
-        self.set_status(if cut { "已剪切" } else { "已复制" });
+        let verb = if cut { "已剪切" } else { "已复制" };
+        if count > 1 {
+            self.set_status(format!("{verb} {count} 项"));
+        } else {
+            self.set_status(verb);
+        }
     }
 
     pub fn paste(&mut self) {
+        if self.active_file_op.is_some() {
+            self.set_status("已有文件任务正在进行中，请等待或取消");
+            return;
+        }
         let Some(yank) = self.yank.clone() else {
             self.set_status("剪贴板为空");
             return;
         };
+        if yank.paths.is_empty() {
+            self.set_status("剪贴板为空");
+            return;
+        }
         let cwd = self.active_tab().cwd.clone();
-        let mut errors: Vec<String> = Vec::new();
-        let mut completed = 0usize;
-        let mut skipped = 0usize;
-        for src in &yank.paths {
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            if yank.cut && same_directory(src.parent(), &cwd) {
-                skipped += 1;
-                continue;
+        let kind = if yank.cut {
+            FileOpKind::Move {
+                srcs: yank.paths.clone(),
+                dest_dir: cwd,
             }
-            let meta = match std::fs::symlink_metadata(src) {
-                Ok(meta) => meta,
-                Err(err) => {
-                    errors.push(format!("{}: {err}", src.display()));
-                    continue;
-                }
-            };
-            let dest = match fs_util::unique_dest(&cwd, name, meta.is_dir()) {
-                Ok(dest) => dest,
-                Err(err) => {
-                    errors.push(format!("{}: {err}", src.display()));
-                    continue;
-                }
-            };
-            if let Err(err) = fs_util::ensure_valid_copy_dest(src, &dest) {
-                errors.push(format!("{}: {err}", src.display()));
-                continue;
-            }
-            let result = if yank.cut {
-                fs_util::move_path(src, &dest)
-            } else {
-                fs_util::copy_recursive(src, &dest)
-            };
-            match result {
-                Ok(()) => completed += 1,
-                Err(err) => errors.push(format!("{}: {err}", src.display())),
-            }
-        }
-        if yank.cut && errors.is_empty() {
-            self.yank = None;
-        }
-        self.reload();
-        if !errors.is_empty() {
-            let message = if errors.len() == 1 {
-                format!("粘贴失败: {}", errors[0])
-            } else {
-                format!("粘贴 {} 项失败: {}", errors.len(), errors[0])
-            };
-            self.set_error(message);
-        } else if completed == 0 && skipped > 0 {
-            self.set_status("源与目标目录相同，未执行粘贴");
-        } else if skipped > 0 {
-            self.set_status(format!("粘贴完成，跳过 {skipped} 项"));
         } else {
-            self.set_status("粘贴完成");
+            FileOpKind::Copy {
+                srcs: yank.paths.clone(),
+                dest_dir: cwd,
+            }
+        };
+        self.submit_file_op(kind, yank.paths);
+    }
+
+    fn submit_file_op(&mut self, kind: FileOpKind, paths: Vec<PathBuf>) {
+        self.next_task_id = self.next_task_id.wrapping_add(1);
+        let task_id = self.next_task_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total = kind.total();
+        let label = kind.label().to_owned();
+        self.active_file_op = Some(ActiveFileOp {
+            task_id,
+            label,
+            completed: 0,
+            total,
+            current_name: String::new(),
+            cancel: cancel.clone(),
+            cancelling: false,
+        });
+        self.active_file_op_paths = paths;
+        self.file_op_worker.submit(FileOpRequest {
+            task_id,
+            kind,
+            cancel,
+            ctx: self.ctx.clone(),
+        });
+    }
+
+    pub fn cancel_file_op(&mut self) {
+        let Some(op) = self.active_file_op.as_mut() else {
+            return;
+        };
+        op.cancel.store(true, Ordering::Relaxed);
+        op.cancelling = true;
+    }
+
+    fn handle_file_op_event(&mut self, event: FileOpEvent) {
+        match event {
+            FileOpEvent::Progress {
+                task_id,
+                completed,
+                total,
+                current_name,
+            } => {
+                if let Some(op) = self.active_file_op.as_mut()
+                    && op.task_id == task_id
+                {
+                    op.completed = completed;
+                    op.total = total;
+                    op.current_name = current_name;
+                }
+            }
+            FileOpEvent::Finished {
+                task_id,
+                label,
+                completed,
+                skipped,
+                cancelled,
+                errors,
+                clear_yank,
+            } => {
+                if let Some(op) = &self.active_file_op
+                    && op.task_id != task_id
+                {
+                    return;
+                }
+                self.active_file_op = None;
+                let operated_paths = std::mem::take(&mut self.active_file_op_paths);
+                if clear_yank && errors.is_empty() && !cancelled {
+                    self.yank = None;
+                }
+                if !cancelled && errors.is_empty() {
+                    let tab = self.active_tab_mut();
+                    for path in &operated_paths {
+                        tab.marked.remove(path);
+                    }
+                }
+                if cancelled {
+                    self.set_status(format!(
+                        "已取消{label}（已完成 {completed} 项）"
+                    ));
+                } else if !errors.is_empty() {
+                    let message = if errors.len() == 1 {
+                        format!("{label}失败: {}", errors[0])
+                    } else {
+                        format!(
+                            "{label} {} 项失败: {}",
+                            errors.len(),
+                            errors[0]
+                        )
+                    };
+                    self.set_error(message);
+                } else if completed == 0 && skipped > 0 {
+                    self.set_status("源与目标目录相同，未执行粘贴");
+                } else if skipped > 0 {
+                    self.set_status(format!("{label}完成，跳过 {skipped} 项"));
+                } else {
+                    self.set_status(format!("{label}完成"));
+                }
+                self.reload();
+            }
         }
     }
 
     pub fn request_delete(&mut self) {
-        let Some(entry) = self.selected_entry().cloned() else {
+        let targets = self.operation_targets();
+        if targets.is_empty() {
             return;
+        }
+        let sample_names: Vec<String> = targets
+            .iter()
+            .take(3)
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .collect();
+        let single_is_dir = if targets.len() == 1 {
+            match self.selected_entry() {
+                Some(entry) if entry.path == targets[0] => entry.is_dir(),
+                _ => std::fs::symlink_metadata(&targets[0])
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false),
+            }
+        } else {
+            false
         };
-        let is_dir = entry.is_dir();
         self.pending_delete = Some(DeleteConfirm {
-            path: entry.path,
-            name: entry.name,
-            is_dir,
+            paths: targets,
+            sample_names,
+            single_is_dir,
         });
     }
 
@@ -605,12 +731,46 @@ impl App {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
-        match trash::delete(&pending.path) {
-            Ok(()) => {
-                self.set_status(format!("已移入回收站: {}", pending.name));
-                self.reload();
-            }
-            Err(err) => self.set_error(format!("删除失败: {err}")),
+        if self.active_file_op.is_some() {
+            self.set_status("已有文件任务正在进行中，请等待或取消");
+            return;
+        }
+        let paths = pending.paths.clone();
+        self.submit_file_op(FileOpKind::Trash { paths: pending.paths }, paths);
+    }
+
+    pub fn copy_path(&mut self, name_only: bool) {
+        let paths = self.operation_targets();
+        if paths.is_empty() {
+            return;
+        }
+        let text = fs_util::format_copy_paths(&paths, name_only);
+        if let Some(ctx) = &self.ctx {
+            ctx.copy_text(text);
+        }
+        let kind = if name_only { "文件名" } else { "路径" };
+        if paths.len() > 1 {
+            self.set_status(format!("已复制 {} 项{kind}", paths.len()));
+        } else {
+            self.set_status(format!("已复制{kind}"));
+        }
+    }
+
+    pub fn open_terminal(&mut self, dir: Option<PathBuf>) {
+        let dir = dir.unwrap_or_else(|| self.active_tab().cwd.clone());
+        match fs_util::open_terminal(&dir) {
+            Ok(()) => self.set_status(format!("已在终端打开: {}", dir.display())),
+            Err(err) => self.set_error(format!("无法打开终端: {err}")),
+        }
+    }
+
+    pub fn reveal_in_system(&mut self, path: Option<PathBuf>) {
+        let path = path
+            .or_else(|| self.selected_entry().map(|entry| entry.path.clone()))
+            .unwrap_or_else(|| self.active_tab().cwd.clone());
+        match fs_util::reveal_in_system(&path) {
+            Ok(()) => self.set_status("已在系统文件管理器中显示"),
+            Err(err) => self.set_error(format!("无法在系统文件管理器中显示: {err}")),
         }
     }
 
@@ -710,9 +870,15 @@ impl App {
             return;
         };
         let is_escape = matches!(action, Action::CloseFilterClear);
-        self.dispatch(action);
-        if is_escape {
-            self.dispatch(Action::ClearStatus);
+        let had_marks = self.active_tab().visual_anchor.is_some()
+            || !self.active_tab().marked.is_empty();
+        if is_escape && had_marks {
+            self.dispatch(Action::ClearMarks);
+        } else {
+            self.dispatch(action);
+            if is_escape {
+                self.dispatch(Action::ClearStatus);
+            }
         }
     }
 
@@ -731,11 +897,21 @@ impl App {
             Action::Reload => self.reload(),
             Action::ToggleHidden => self.toggle_hidden(),
             Action::ToggleThreePane => self.toggle_three_pane(),
+            Action::ToggleMark => self.active_tab_mut().toggle_mark(),
+            Action::ToggleVisualSelect => {
+                self.active_tab_mut().toggle_visual_select();
+            }
+            Action::SelectAll => self.active_tab_mut().select_all(),
+            Action::ClearMarks => self.active_tab_mut().clear_marks(),
             Action::Yank { cut } => self.yank_selected(cut),
             Action::Paste => self.paste(),
+            Action::CancelFileOp => self.cancel_file_op(),
             Action::RequestDelete => self.request_delete(),
             Action::ConfirmDelete => self.confirm_delete(),
             Action::CancelDelete => self.cancel_delete(),
+            Action::CopyPath { name_only } => self.copy_path(name_only),
+            Action::OpenTerminal(path) => self.open_terminal(path),
+            Action::RevealInSystem(path) => self.reveal_in_system(path),
             Action::StartRename => self.start_rename(),
             Action::StartNew { dir } => self.start_new(dir),
             Action::UpdateDialogValue(value) => {
@@ -764,19 +940,39 @@ impl App {
                 let tab = self.active_tab_mut();
                 tab.filter = Some(text);
                 tab.selected = 0;
+                tab.visual_anchor = None;
+                tab.visual_base.clear();
                 tab.recompute_visible();
             }
             Action::CloseFilterKeep => {
                 self.filter_focus = false;
             }
             Action::CloseFilterClear => {
+                let has_marks = {
+                    let tab = self.active_tab();
+                    tab.visual_anchor.is_some() || !tab.marked.is_empty()
+                };
+                if has_marks {
+                    self.active_tab_mut().clear_marks();
+                } else {
+                    self.filter_focus = false;
+                    let tab = self.active_tab_mut();
+                    tab.filter = None;
+                    tab.recompute_visible();
+                }
+            }
+            Action::ClearFilter => {
                 self.filter_focus = false;
                 let tab = self.active_tab_mut();
                 tab.filter = None;
+                tab.visual_anchor = None;
+                tab.visual_base.clear();
                 tab.recompute_visible();
             }
             Action::ClearStatus => {
                 self.status.clear();
+                self.status_error = false;
+                self.yank = None;
             }
             Action::SetPageStep(step) => {
                 self.page_step = step.max(5);
@@ -840,16 +1036,6 @@ fn is_relevant_watch_event(event: &Event) -> bool {
     !matches!(event.kind, EventKind::Access(_))
 }
 
-fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
-    let Some(src_parent) = src_parent else {
-        return false;
-    };
-    match (std::fs::canonicalize(src_parent), std::fs::canonicalize(cwd)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => src_parent == cwd,
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::ui::draw(self, ui);
@@ -896,6 +1082,24 @@ mod tests {
         }
         let app = App::with_cwd(tmp.path().to_path_buf());
         (tmp, app)
+    }
+
+    fn drain_file_events(app: &mut App) {
+        while let Ok(event) = app.file_op_worker.try_recv() {
+            app.handle_file_op_event(event);
+        }
+    }
+
+    fn wait_for_file_op(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            drain_file_events(app);
+            if app.active_file_op.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "file operation timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1003,6 +1207,7 @@ mod tests {
         let mut app = App::with_cwd(tmp.path().to_path_buf());
         app.yank_selected(true);
         app.paste();
+        wait_for_file_op(&mut app);
         assert!(a.exists());
         assert!(!tmp.path().join("a (1).txt").exists());
         assert!(app.yank.is_none());
@@ -1021,6 +1226,7 @@ mod tests {
             cut: false,
         });
         app.paste();
+        wait_for_file_op(&mut app);
         assert!(app.status_error);
         assert!(app.status.contains("子目录"));
         assert!(!inner.join("src").exists());
@@ -1181,6 +1387,7 @@ mod tests {
             cut: false,
         });
         app.paste();
+        wait_for_file_op(&mut app);
         assert!(app.status_error);
         assert!(app.status.starts_with("粘贴失败:"));
         let req_id = app.active_tab().dir_req_id;
@@ -1194,6 +1401,157 @@ mod tests {
         });
         assert!(app.status_error);
         assert!(app.status.starts_with("粘贴失败:"));
+    }
+
+    #[test]
+    fn operation_targets_prefers_marks_in_entry_order() {
+        let tmp = TempDir::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(tmp.path().join(name), b"x").unwrap();
+        }
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.active_tab_mut().marked.insert(tmp.path().join("c.txt"));
+        app.active_tab_mut().marked.insert(tmp.path().join("a.txt"));
+        assert_eq!(
+            app.operation_targets(),
+            vec![tmp.path().join("a.txt"), tmp.path().join("c.txt")]
+        );
+        app.active_tab_mut().clear_marks();
+        app.move_to(1);
+        assert_eq!(app.operation_targets(), vec![tmp.path().join("b.txt")]);
+    }
+
+    #[test]
+    fn batch_copy_of_marked_files_completes_asynchronously() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.yank = Some(Yank {
+            paths: vec![a.clone(), b.clone()],
+            cut: false,
+        });
+        app.active_tab_mut().marked.insert(a.clone());
+        app.active_tab_mut().marked.insert(b.clone());
+        app.paste();
+        let op = app.active_file_op.as_ref().expect("task should start");
+        assert_eq!(op.total, 2);
+        wait_for_file_op(&mut app);
+        assert!(app.active_file_op.is_none());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("a (1).txt")).unwrap(),
+            "A"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("b (1).txt")).unwrap(),
+            "B"
+        );
+        assert!(app.active_tab().marked.is_empty());
+        assert_eq!(app.status, "粘贴完成");
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn cancel_file_op_cancels_running_batch_copy() {
+        let tmp = TempDir::new();
+        let mut paths = Vec::new();
+        for i in 0..300 {
+            let path = tmp.path().join(format!("f{i:03}.txt"));
+            fs::write(&path, vec![b'x'; 4096]).unwrap();
+            paths.push(path);
+        }
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.yank = Some(Yank {
+            paths: paths.clone(),
+            cut: false,
+        });
+        app.paste();
+        app.dispatch(Action::CancelFileOp);
+        if let Some(op) = &app.active_file_op {
+            assert!(op.cancelling);
+            assert!(op.cancel.load(Ordering::Relaxed));
+        }
+        wait_for_file_op(&mut app);
+        assert!(app.status.contains("取消"));
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn copy_path_action_reports_counts() {
+        let (_tmp, mut app) = app_with_files(2);
+        let paths = app
+            .active_tab()
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        let tab = app.active_tab_mut();
+        for path in &paths {
+            tab.marked.insert(path.clone());
+        }
+        app.dispatch(Action::CopyPath { name_only: false });
+        assert!(app.status.contains("已复制"));
+        assert!(app.status.contains('2'));
+        app.dispatch(Action::CopyPath { name_only: true });
+        assert!(app.status.contains("文件名"));
+    }
+
+    #[test]
+    fn navigation_clears_marks_and_visual_state() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("inside.txt"), b"x").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.active_tab_mut().marked.insert(dir.clone());
+        app.active_tab_mut().visual_anchor = Some(0);
+        app.active_tab_mut().visual_base.insert(dir.clone());
+        app.enter_selected();
+        assert!(app.active_tab().marked.is_empty());
+        assert!(app.active_tab().visual_anchor.is_none());
+        assert!(app.active_tab().visual_base.is_empty());
+    }
+
+    #[test]
+    fn request_delete_collects_batch_targets() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.active_tab_mut().marked.insert(a.clone());
+        app.active_tab_mut().marked.insert(b.clone());
+        app.dispatch(Action::RequestDelete);
+        let pending = app.pending_delete.as_ref().expect("confirm dialog");
+        assert_eq!(pending.paths, vec![a, b]);
+        assert_eq!(pending.sample_names, vec!["a.txt", "b.txt"]);
+        assert!(!pending.single_is_dir);
+        app.cancel_delete();
+        assert!(app.pending_delete.is_none());
+    }
+
+    #[test]
+    fn escape_clears_marks_before_filter() {
+        let (_tmp, mut app) = app_with_files(3);
+        app.active_tab_mut().filter = Some(String::new());
+        app.active_tab_mut().recompute_visible();
+        let first = app.active_tab().entries[0].path.clone();
+        app.active_tab_mut().marked.insert(first);
+        app.active_tab_mut().visual_anchor = Some(0);
+        app.handle_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.active_tab().marked.is_empty());
+        assert!(app.active_tab().visual_anchor.is_none());
+        assert!(app.active_tab().filter.is_some());
+
+        app.handle_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.active_tab().filter.is_none());
+        app.yank_selected(false);
+        assert!(app.yank.is_some());
+        app.handle_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.yank.is_none());
     }
 
     #[test]

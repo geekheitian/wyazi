@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::fs_util::Entry;
@@ -18,6 +19,11 @@ pub struct Tab {
     pub parent_entries: Vec<Entry>,
     pub parent_loading: bool,
     pub parent_req_id: u64,
+    pub marked: HashSet<PathBuf>,
+    pub visual_anchor: Option<usize>,
+    /// Marks captured when range selection started, so moving the cursor back
+    /// shrinks the range instead of accumulating stale entries.
+    pub visual_base: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -37,6 +43,9 @@ impl Tab {
             parent_entries: Vec::new(),
             parent_loading: false,
             parent_req_id: 0,
+            marked: HashSet::new(),
+            visual_anchor: None,
+            visual_base: HashSet::new(),
         }
     }
 
@@ -51,6 +60,12 @@ impl Tab {
             _ => (0..self.entries.len()).collect(),
         };
         self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+        if let Some(anchor) = self.visual_anchor
+            && anchor >= self.visible.len()
+        {
+            self.visual_anchor = None;
+            self.visual_base.clear();
+        }
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
@@ -64,6 +79,7 @@ impl Tab {
         let max = self.visible.len() as isize - 1;
         self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
         self.scroll_to = Some(self.selected);
+        self.apply_visual_range();
     }
 
     pub fn move_to(&mut self, index: usize) {
@@ -72,11 +88,83 @@ impl Tab {
         }
         self.selected = index.min(self.visible.len() - 1);
         self.scroll_to = Some(self.selected);
+        self.apply_visual_range();
+    }
+
+    fn apply_visual_range(&mut self) {
+        let Some(anchor) = self.visual_anchor else {
+            return;
+        };
+        let low = anchor.min(self.selected);
+        let high = anchor.max(self.selected);
+        self.marked = self.visual_base.clone();
+        for row in low..=high {
+            if let Some(&entry_index) = self.visible.get(row) {
+                self.marked.insert(self.entries[entry_index].path.clone());
+            }
+        }
+    }
+
+    pub fn toggle_mark(&mut self) {
+        if self.visual_anchor.is_some() {
+            self.visual_anchor = None;
+            self.visual_base.clear();
+        }
+        let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) else {
+            return;
+        };
+        if !self.marked.remove(&path) {
+            self.marked.insert(path);
+        }
+        self.move_sel(1);
+    }
+
+    pub fn toggle_visual_select(&mut self) {
+        if self.visual_anchor.is_some() {
+            self.visual_anchor = None;
+            self.visual_base.clear();
+            return;
+        }
+        let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) else {
+            return;
+        };
+        self.visual_anchor = Some(self.selected);
+        self.visual_base = self.marked.clone();
+        self.marked.insert(path);
+    }
+
+    pub fn select_all(&mut self) {
+        let visible_paths: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .map(|&index| self.entries[index].path.clone())
+            .collect();
+        let all_marked = !visible_paths.is_empty()
+            && visible_paths.iter().all(|path| self.marked.contains(path));
+        if all_marked {
+            for path in &visible_paths {
+                self.marked.remove(path);
+            }
+        } else {
+            self.marked.extend(visible_paths);
+        }
+        self.visual_anchor = None;
+        self.visual_base.clear();
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.marked.clear();
+        self.visual_anchor = None;
+        self.visual_base.clear();
     }
 
     pub fn apply_entries(&mut self, entries: Vec<Entry>, restore_path: Option<PathBuf>) {
         self.entries = entries;
         self.loading = false;
+        let existing: HashSet<PathBuf> =
+            self.entries.iter().map(|entry| entry.path.clone()).collect();
+        self.marked.retain(|path| existing.contains(path));
+        self.visual_base.retain(|path| existing.contains(path));
         if restore_path.is_some() {
             self.pending_select_path = restore_path;
         }
@@ -112,6 +200,109 @@ mod tests {
             modified: None,
             hidden: false,
         }
+    }
+
+    fn tab_with_files(names: &[&str]) -> (Tab, Vec<PathBuf>) {
+        let cwd = PathBuf::from("/tmp/wyazi-tab-multi");
+        let mut tab = Tab::new(cwd.clone());
+        let paths: Vec<PathBuf> = names.iter().map(|name| cwd.join(name)).collect();
+        let entries: Vec<Entry> = paths.iter().map(|path| entry(path)).collect();
+        tab.apply_entries(entries, None);
+        (tab, paths)
+    }
+
+    #[test]
+    fn toggle_mark_marks_current_and_moves_down() {
+        let (mut tab, paths) = tab_with_files(&["a.txt", "b.txt", "c.txt"]);
+        tab.toggle_mark();
+        assert!(tab.marked.contains(&paths[0]));
+        assert_eq!(tab.selected, 1);
+        tab.toggle_mark();
+        assert!(tab.marked.contains(&paths[0]));
+        assert!(tab.marked.contains(&paths[1]));
+        assert_eq!(tab.selected, 2);
+    }
+
+    #[test]
+    fn visual_select_expands_and_shrinks_with_cursor() {
+        let (mut tab, paths) = tab_with_files(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        tab.toggle_mark();
+        assert!(tab.marked.contains(&paths[0]));
+        assert_eq!(tab.selected, 1);
+
+        tab.toggle_visual_select();
+        assert_eq!(tab.visual_anchor, Some(1));
+        assert!(tab.marked.contains(&paths[0]));
+        assert!(tab.marked.contains(&paths[1]));
+
+        tab.move_sel(2);
+        assert_eq!(tab.selected, 3);
+        for path in &paths {
+            assert!(tab.marked.contains(path));
+        }
+
+        tab.move_sel(-1);
+        assert_eq!(tab.selected, 2);
+        assert!(tab.marked.contains(&paths[0]));
+        assert!(tab.marked.contains(&paths[1]));
+        assert!(tab.marked.contains(&paths[2]));
+        assert!(!tab.marked.contains(&paths[3]));
+
+        tab.toggle_visual_select();
+        assert!(tab.visual_anchor.is_none());
+        assert!(tab.marked.contains(&paths[2]));
+        assert!(!tab.marked.contains(&paths[3]));
+    }
+
+    #[test]
+    fn select_all_toggles_visible_marks() {
+        let (mut tab, paths) = tab_with_files(&["a.txt", "b.txt", "c.txt"]);
+        tab.select_all();
+        assert_eq!(tab.marked.len(), 3);
+        assert!(paths.iter().all(|path| tab.marked.contains(path)));
+
+        tab.select_all();
+        assert!(tab.marked.is_empty());
+
+        tab.marked.insert(paths[0].clone());
+        tab.select_all();
+        assert_eq!(tab.marked.len(), 3);
+    }
+
+    #[test]
+    fn navigating_clears_marks() {
+        let (mut tab, paths) = tab_with_files(&["a.txt", "b.txt"]);
+        tab.marked.insert(paths[0].clone());
+        tab.visual_anchor = Some(0);
+        tab.visual_base.insert(paths[0].clone());
+
+        tab.cwd = PathBuf::from("/tmp/wyazi-tab-other");
+        tab.entries.clear();
+        tab.visible.clear();
+        tab.selected = 0;
+        tab.filter = None;
+        tab.scroll_to = None;
+        tab.scroll_offset = None;
+        tab.clear_marks();
+
+        assert!(tab.marked.is_empty());
+        assert!(tab.visual_anchor.is_none());
+        assert!(tab.visual_base.is_empty());
+    }
+
+    #[test]
+    fn apply_entries_keeps_existing_marks_and_drops_deleted() {
+        let (mut tab, paths) = tab_with_files(&["a.txt", "b.txt"]);
+        tab.marked.insert(paths[0].clone());
+        tab.marked.insert(paths[1].clone());
+        tab.visual_base = tab.marked.clone();
+        tab.visual_anchor = Some(0);
+
+        tab.apply_entries(vec![entry(&paths[0])], None);
+        assert!(tab.marked.contains(&paths[0]));
+        assert!(!tab.marked.contains(&paths[1]));
+        assert!(tab.visual_base.contains(&paths[0]));
+        assert!(!tab.visual_base.contains(&paths[1]));
     }
 
     #[test]

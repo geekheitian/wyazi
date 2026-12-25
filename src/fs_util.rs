@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,30 +297,60 @@ fn ensure_valid_copy_dest_with_meta(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    ensure_valid_copy_dest_with_meta(src, dst, &meta)?;
-    copy_entry(src, dst, &meta)
+    let cancel = AtomicBool::new(false);
+    copy_recursive_cancellable(src, dst, &cancel)
 }
 
-fn copy_entry(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<()> {
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "已取消")
+}
+
+fn ensure_not_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled_error());
+    }
+    Ok(())
+}
+
+pub fn copy_recursive_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    ensure_not_cancelled(cancel)?;
+    let meta = fs::symlink_metadata(src)?;
+    ensure_valid_copy_dest_with_meta(src, dst, &meta)?;
+    copy_entry(src, dst, &meta, cancel)
+}
+
+fn copy_entry(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    ensure_not_cancelled(cancel)?;
     if meta.file_type().is_symlink() {
         return copy_symlink(src, dst);
     }
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for child in fs::read_dir(src)? {
+            ensure_not_cancelled(cancel)?;
             let child = child?;
             let child_src = child.path();
             let child_dst = dst.join(child.file_name());
             let child_meta = fs::symlink_metadata(&child_src)?;
-            copy_entry(&child_src, &child_dst, &child_meta)?;
+            copy_entry(&child_src, &child_dst, &child_meta, cancel)?;
         }
         return Ok(());
     }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    ensure_not_cancelled(cancel)?;
     fs::copy(src, dst)?;
     Ok(())
 }
@@ -495,16 +527,131 @@ fn same_symlink_entry(
     false
 }
 
+#[allow(dead_code)]
 pub fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
+    let cancel = AtomicBool::new(false);
+    move_path_cancellable(src, dst, &cancel)
+}
+
+pub fn move_path_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    ensure_not_cancelled(cancel)?;
     ensure_valid_copy_dest(src, dst)?;
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if is_cross_device(&err) => {
-            copy_recursive(src, dst)?;
+            // Cancellation or copy failure must never delete the source: the
+            // source is only removed after a complete copy.
+            copy_recursive_cancellable(src, dst, cancel)?;
+            ensure_not_cancelled(cancel)?;
             let meta = fs::symlink_metadata(src)?;
             remove_entry(src, &meta)
         }
         Err(err) => Err(err),
+    }
+}
+
+pub fn format_copy_paths(paths: &[PathBuf], name_only: bool) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            if name_only {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            } else {
+                path.display().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn open_terminal(dir: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        match Command::new("wt.exe").arg("-d").arg(dir).spawn() {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Command::new("powershell.exe")
+                .current_dir(dir)
+                .spawn()
+                .map(|_| ()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for program in [
+            "x-terminal-emulator",
+            "kitty",
+            "alacritty",
+            "gnome-terminal",
+            "konsole",
+            "xterm",
+        ] {
+            match Command::new(program).current_dir(dir).spawn() {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "未找到可用的终端程序",
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台不支持打开终端",
+        ))
+    }
+}
+
+pub fn reveal_in_system(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if path.parent().is_none() {
+            return open_with_default(path);
+        }
+        let target = path.display().to_string();
+        if target.contains('"') {
+            return open_with_default(path.parent().unwrap_or(path));
+        }
+        let target = target.trim_end_matches(['\\', '/']);
+        let spawned = Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{target}\""))
+            .spawn();
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(_) => open_with_default(path.parent().unwrap_or(path)),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        open_with_default(path.parent().unwrap_or(path))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        open_with_default(path.parent().unwrap_or(path))
     }
 }
 
@@ -719,6 +866,46 @@ mod tests {
 
         let missing = tmp.path().join("missing");
         assert_eq!(collect_macos_volumes(&missing), vec![PathBuf::from("/")]);
+    }
+
+    #[test]
+    fn copy_recursive_cancellable_stops_when_cancelled() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested").join("a.txt"), b"hello").unwrap();
+        let dst = tmp.path().join("dst");
+        let cancel = AtomicBool::new(true);
+        let err = copy_recursive_cancellable(&src, &dst, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn move_path_cancellable_keeps_source_when_cancelled() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("move-me.txt");
+        fs::write(&src, b"data").unwrap();
+        let dst = tmp.path().join("moved.txt");
+        let cancel = AtomicBool::new(true);
+        let err = move_path_cancellable(&src, &dst, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(src.exists());
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn format_copy_paths_joins_paths_and_names() {
+        let paths = vec![
+            PathBuf::from("/tmp/a/one.txt"),
+            PathBuf::from("/tmp/a/two.txt"),
+        ];
+        assert_eq!(
+            format_copy_paths(&paths, false),
+            "/tmp/a/one.txt\n/tmp/a/two.txt"
+        );
+        assert_eq!(format_copy_paths(&paths, true), "one.txt\ntwo.txt");
+        assert_eq!(format_copy_paths(&[], false), "");
     }
 
     #[test]

@@ -81,7 +81,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
 
     app.tick_preview(&ctx);
 
-    status_bar(app, ui);
+    status_bar(app, ui, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
     let content_width = ui.available_width();
     if app.three_pane && content_width >= THREE_PANE_MIN_WIDTH {
         parent_panel(app, ui, &mut actions);
@@ -197,7 +198,7 @@ fn handle_input(
             };
             match key {
                 Key::Escape => {
-                    actions.push(Action::CloseFilterClear);
+                    actions.push(Action::ClearFilter);
                     ctx.memory_mut(|m| m.surrender_focus(search_id()));
                 }
                 Key::Enter => {
@@ -241,6 +242,12 @@ fn handle_input(
                 app.keymap.resolve(*key, *modifiers, page_step)
         {
             let is_escape = matches!(action, Action::CloseFilterClear);
+            let had_marks = app.active_tab().visual_anchor.is_some()
+                || !app.active_tab().marked.is_empty();
+            if is_escape && had_marks {
+                actions.push(Action::ClearMarks);
+                continue;
+            }
             actions.push(action);
             if is_escape {
                 actions.push(Action::ClearStatus);
@@ -386,7 +393,7 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     panel_actions.push(Action::UpdateFilter(text.clone()));
                 }
                 if ui.button("✕").clicked() {
-                    panel_actions.push(Action::CloseFilterClear);
+                    panel_actions.push(Action::ClearFilter);
                     panel_actions.push(Action::MoveTo(0));
                     ui.ctx()
                         .memory_mut(|m| m.surrender_focus(search_id()));
@@ -423,12 +430,12 @@ fn current_volume<'a>(volumes: &'a [PathBuf], cwd: &Path) -> Option<&'a Path> {
         .map(PathBuf::as_path)
 }
 
-fn status_bar(app: &App, ui: &mut egui::Ui) {
+fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     egui::Panel::bottom("status_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
             if app.status.is_empty() {
                 ui.weak(
-                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · d 删除 · r 重命名 · a 新建 · . 隐藏 · \\ 三栏 · / 过滤",
+                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · d 删除 · r 重命名 · a 新建 · Space 标记 · . 隐藏 · / 过滤",
                 );
             } else {
                 let color = if app.status_error {
@@ -447,6 +454,42 @@ fn status_bar(app: &App, ui: &mut egui::Ui) {
                     ))
                     .color(Color32::from_rgb(200, 180, 90)),
                 );
+            }
+            let tab = app.active_tab();
+            if tab.visual_anchor.is_some() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "[范围选 {} 项]",
+                        tab.marked.len()
+                    ))
+                    .color(Color32::from_rgb(230, 185, 75)),
+                );
+            } else if !tab.marked.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "[已选 {} 项]",
+                        tab.marked.len()
+                    ))
+                    .color(Color32::from_rgb(230, 185, 75)),
+                );
+            }
+            if let Some(op) = &app.active_file_op {
+                ui.spinner();
+                let detail = if op.cancelling {
+                    format!(
+                        "{} {}/{}: {} 正在取消…",
+                        op.label, op.completed, op.total, op.current_name
+                    )
+                } else {
+                    format!(
+                        "{} {}/{}: {}",
+                        op.label, op.completed, op.total, op.current_name
+                    )
+                };
+                ui.label(detail);
+                if ui.small_button("取消").clicked() {
+                    actions.push(Action::CancelFileOp);
+                }
             }
         });
     });
@@ -633,9 +676,29 @@ fn paint_dir_preview_row(ui: &mut egui::Ui, item: &DirPreviewItem) {
     paint_compact_entry(ui, rect, &item.name, item.kind, false);
 }
 
+fn reveal_menu_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "在 Finder 中显示 (E)"
+    }
+    #[cfg(windows)]
+    {
+        "在资源管理器中显示 (E)"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "在系统文件管理器中显示 (E)"
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "在系统文件管理器中显示 (E)"
+    }
+}
+
 fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let tab = app.active_tab();
     let current_page_step = app.page_step;
+    let has_yank = app.yank.is_some();
     egui::CentralPanel::default().show(ui, |ui| {
         if tab.visible.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -666,6 +729,9 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             for row in range {
                 let entry = &tab.entries[tab.visible[row]];
                 let selected = row == tab.selected;
+                let marked = tab.marked.contains(&entry.path);
+                let entry_path = entry.path.clone();
+                let entry_is_dir = entry.is_dir();
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), ROW_HEIGHT),
                     Sense::click(),
@@ -677,13 +743,81 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         Color32::from_rgb(38, 79, 120),
                     );
                 }
-                paint_row(ui, rect, entry, selected);
+                paint_row(ui, rect, entry, selected, marked);
                 if resp.clicked() {
                     clicked = Some(row);
                 }
                 if resp.double_clicked() {
                     opened = Some(row);
                 }
+                if resp.secondary_clicked() && !marked {
+                    if !tab.marked.is_empty() || tab.visual_anchor.is_some() {
+                        actions.push(Action::ClearMarks);
+                    }
+                    if !selected {
+                        actions.push(Action::SelectRow(row));
+                    }
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("打开").clicked() {
+                        ui.close();
+                        actions.push(Action::EnterSelected);
+                    }
+                    ui.separator();
+                    if ui.button("复制 (y)").clicked() {
+                        ui.close();
+                        actions.push(Action::Yank { cut: false });
+                    }
+                    if ui.button("剪切 (x)").clicked() {
+                        ui.close();
+                        actions.push(Action::Yank { cut: true });
+                    }
+                    if ui
+                        .add_enabled(has_yank, egui::Button::new("粘贴 (p)"))
+                        .clicked()
+                    {
+                        ui.close();
+                        actions.push(Action::Paste);
+                    }
+                    if ui
+                        .add_enabled(
+                            tab.marked.len() <= 1,
+                            egui::Button::new("重命名 (r)"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        actions.push(Action::StartRename);
+                    }
+                    if ui.button("移入回收站 (d)").clicked() {
+                        ui.close();
+                        actions.push(Action::RequestDelete);
+                    }
+                    ui.separator();
+                    if ui.button("复制路径 (c)").clicked() {
+                        ui.close();
+                        actions.push(Action::CopyPath { name_only: false });
+                    }
+                    if ui.button("复制文件名 (C)").clicked() {
+                        ui.close();
+                        actions.push(Action::CopyPath { name_only: true });
+                    }
+                    let terminal_target = if entry_is_dir {
+                        Some(entry_path.clone())
+                    } else {
+                        None
+                    };
+                    if ui.button("在终端打开 (T)").clicked() {
+                        ui.close();
+                        actions.push(Action::OpenTerminal(terminal_target));
+                    }
+                    if ui.button(reveal_menu_label()).clicked() {
+                        ui.close();
+                        actions.push(Action::RevealInSystem(Some(
+                            entry_path.clone(),
+                        )));
+                    }
+                });
             }
         });
 
@@ -780,10 +914,36 @@ fn paint_compact_entry(
     );
 }
 
-fn paint_row(ui: &egui::Ui, rect: egui::Rect, entry: &fs_util::Entry, selected: bool) {
+fn paint_row(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    entry: &fs_util::Entry,
+    selected: bool,
+    marked: bool,
+) {
     let font = FontId::monospace(14.0);
     let meta_font = FontId::monospace(12.0);
     let y = rect.center().y;
+
+    if marked {
+        let painter = ui.painter();
+        if !selected {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(230, 185, 75, 22),
+            );
+        }
+        let bar = egui::Rect::from_min_size(
+            rect.left_top(),
+            egui::vec2(3.0, rect.height()),
+        );
+        painter.rect_filled(
+            bar,
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(230, 185, 75),
+        );
+    }
 
     let (marker, marker_color) = marker_for(entry.kind);
     let name_color = if selected {
@@ -940,8 +1100,33 @@ fn delete_confirm_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Actio
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
-            let kind = if pending.is_dir { "文件夹" } else { "文件" };
-            ui.label(format!("将{kind} “{}” 移入回收站？", pending.name));
+            if pending.paths.len() <= 1 {
+                let kind = if pending.single_is_dir {
+                    "文件夹"
+                } else {
+                    "文件"
+                };
+                let name = pending
+                    .sample_names
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("");
+                ui.label(format!("将{kind} “{name}” 移入回收站？"));
+            } else {
+                ui.label(format!(
+                    "将 {} 项移入回收站？",
+                    pending.paths.len()
+                ));
+                for name in &pending.sample_names {
+                    ui.weak(name);
+                }
+                if pending.paths.len() > pending.sample_names.len() {
+                    ui.weak(format!(
+                        "… 等 {} 项",
+                        pending.paths.len()
+                    ));
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("移入回收站 (y)").clicked() {

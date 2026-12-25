@@ -1,6 +1,7 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::fs_util::{self, Entry};
@@ -165,6 +166,248 @@ fn preview_worker_loop(
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum FileOpKind {
+    Copy { srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    Move { srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    Trash { paths: Vec<PathBuf> },
+}
+
+impl FileOpKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Copy { .. } | Self::Move { .. } => "粘贴",
+            Self::Trash { .. } => "删除",
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        match self {
+            Self::Copy { srcs, .. } | Self::Move { srcs, .. } => srcs.len(),
+            Self::Trash { paths } => paths.len(),
+        }
+    }
+}
+
+pub struct FileOpRequest {
+    pub task_id: u64,
+    pub kind: FileOpKind,
+    pub cancel: Arc<AtomicBool>,
+    pub ctx: Option<egui::Context>,
+}
+
+pub enum FileOpEvent {
+    Progress {
+        task_id: u64,
+        completed: usize,
+        total: usize,
+        current_name: String,
+    },
+    Finished {
+        task_id: u64,
+        label: &'static str,
+        completed: usize,
+        skipped: usize,
+        cancelled: bool,
+        errors: Vec<String>,
+        clear_yank: bool,
+    },
+}
+
+pub struct FileOpWorker {
+    tx: Sender<FileOpRequest>,
+    rx: Receiver<FileOpEvent>,
+}
+
+impl FileOpWorker {
+    pub fn spawn() -> Self {
+        let (tx_req, rx_req) = mpsc::channel();
+        let (tx_event, rx_event) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("wyazi-file-op-worker".to_owned())
+            .spawn(move || file_op_worker_loop(rx_req, tx_event))
+            .expect("failed to spawn file operation worker");
+        Self {
+            tx: tx_req,
+            rx: rx_event,
+        }
+    }
+
+    pub fn submit(&self, request: FileOpRequest) {
+        let _ = self.tx.send(request);
+    }
+
+    pub fn try_recv(&self) -> Result<FileOpEvent, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+struct OpProgress<'a> {
+    task_id: u64,
+    tx: &'a Sender<FileOpEvent>,
+    ctx: &'a Option<egui::Context>,
+}
+
+impl OpProgress<'_> {
+    fn report(&self, completed: usize, total: usize, current_name: String) {
+        let _ = self.tx.send(FileOpEvent::Progress {
+            task_id: self.task_id,
+            completed,
+            total,
+            current_name,
+        });
+        if let Some(ctx) = self.ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn file_op_worker_loop(rx: Receiver<FileOpRequest>, tx: Sender<FileOpEvent>) {
+    while let Ok(request) = rx.recv() {
+        let label = request.kind.label();
+        let progress = OpProgress {
+            task_id: request.task_id,
+            tx: &tx,
+            ctx: &request.ctx,
+        };
+        let (completed, skipped, cancelled, errors, clear_yank) = match &request.kind {
+            FileOpKind::Copy { srcs, dest_dir } => process_transfer(
+                srcs,
+                dest_dir,
+                false,
+                &request.cancel,
+                &progress,
+            ),
+            FileOpKind::Move { srcs, dest_dir } => process_transfer(
+                srcs,
+                dest_dir,
+                true,
+                &request.cancel,
+                &progress,
+            ),
+            FileOpKind::Trash { paths } => {
+                process_trash(paths, &request.cancel, &progress)
+            }
+        };
+        let event = FileOpEvent::Finished {
+            task_id: request.task_id,
+            label,
+            completed,
+            skipped,
+            cancelled,
+            errors,
+            clear_yank,
+        };
+        if tx.send(event).is_err() {
+            break;
+        }
+        if let Some(ctx) = &request.ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn process_transfer(
+    srcs: &[PathBuf],
+    dest_dir: &Path,
+    cut: bool,
+    cancel: &AtomicBool,
+    progress: &OpProgress<'_>,
+) -> (usize, usize, bool, Vec<String>, bool) {
+    let total = srcs.len();
+    let mut completed = 0usize;
+    let mut skipped = 0usize;
+    let mut cancelled = false;
+    let mut errors = Vec::new();
+    for src in srcs {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let current_name = src
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.display().to_string());
+        progress.report(completed, total, current_name);
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        if cut && same_directory(src.parent(), dest_dir) {
+            skipped += 1;
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(meta) => meta,
+            Err(err) => {
+                errors.push(format!("{}: {err}", src.display()));
+                continue;
+            }
+        };
+        let dest = match fs_util::unique_dest(dest_dir, name, meta.is_dir()) {
+            Ok(dest) => dest,
+            Err(err) => {
+                errors.push(format!("{}: {err}", src.display()));
+                continue;
+            }
+        };
+        if let Err(err) = fs_util::ensure_valid_copy_dest(src, &dest) {
+            errors.push(format!("{}: {err}", src.display()));
+            continue;
+        }
+        let result = if cut {
+            fs_util::move_path_cancellable(src, &dest, cancel)
+        } else {
+            fs_util::copy_recursive_cancellable(src, &dest, cancel)
+        };
+        match result {
+            Ok(()) => completed += 1,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                cancelled = true;
+                break;
+            }
+            Err(err) => errors.push(format!("{}: {err}", src.display())),
+        }
+    }
+    (completed, skipped, cancelled, errors, true)
+}
+
+fn process_trash(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &OpProgress<'_>,
+) -> (usize, usize, bool, Vec<String>, bool) {
+    let total = paths.len();
+    let mut completed = 0usize;
+    let mut cancelled = false;
+    let mut errors = Vec::new();
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let current_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        progress.report(completed, total, current_name);
+        match trash::delete(path) {
+            Ok(()) => completed += 1,
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
+        }
+    }
+    (completed, 0, cancelled, errors, false)
+}
+
+fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
+    let Some(src_parent) = src_parent else {
+        return false;
+    };
+    match (std::fs::canonicalize(src_parent), std::fs::canonicalize(cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_parent == cwd,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +547,113 @@ mod tests {
         let tab = app.active_tab();
         assert_eq!(tab.entries.len(), 1);
         assert_eq!(tab.entries[0].name, "fresh.txt");
+    }
+
+    #[test]
+    fn file_op_worker_copies_batch_and_reports_progress() {
+        let tmp = TempDir::new();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let mut srcs = Vec::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let path = src_dir.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            srcs.push(path);
+        }
+        let worker = FileOpWorker::spawn();
+        let cancel = Arc::new(AtomicBool::new(false));
+        worker.submit(FileOpRequest {
+            task_id: 9,
+            kind: FileOpKind::Copy {
+                srcs,
+                dest_dir: dst_dir.clone(),
+            },
+            cancel: cancel.clone(),
+            ctx: None,
+        });
+        let mut progress_events = Vec::new();
+        loop {
+            let event = worker
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("file worker should emit events");
+            match event {
+                FileOpEvent::Progress {
+                    completed,
+                    total,
+                    current_name,
+                    ..
+                } => progress_events.push((completed, total, current_name)),
+                FileOpEvent::Finished {
+                    completed,
+                    skipped,
+                    cancelled,
+                    errors,
+                    label,
+                    clear_yank,
+                    ..
+                } => {
+                    assert_eq!(completed, 3);
+                    assert_eq!(skipped, 0);
+                    assert!(!cancelled);
+                    assert!(errors.is_empty());
+                    assert_eq!(label, "粘贴");
+                    assert!(clear_yank);
+                    break;
+                }
+            }
+        }
+        assert_eq!(progress_events.len(), 3);
+        assert_eq!(progress_events[0].0, 0);
+        assert_eq!(progress_events[0].1, 3);
+        assert_eq!(progress_events[1].0, 1);
+        assert_eq!(progress_events[2].0, 2);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(
+                fs::read_to_string(dst_dir.join(name)).unwrap(),
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn file_op_worker_honours_preset_cancel() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("a.txt");
+        let dst_dir = tmp.path().join("dst");
+        fs::write(&src, b"a").unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let worker = FileOpWorker::spawn();
+        let cancel = Arc::new(AtomicBool::new(true));
+        worker.submit(FileOpRequest {
+            task_id: 4,
+            kind: FileOpKind::Copy {
+                srcs: vec![src],
+                dest_dir: dst_dir.clone(),
+            },
+            cancel,
+            ctx: None,
+        });
+        let event = worker
+            .rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("file worker should finish");
+        match event {
+            FileOpEvent::Finished {
+                cancelled,
+                completed,
+                errors,
+                ..
+            } => {
+                assert!(cancelled);
+                assert_eq!(completed, 0);
+                assert!(errors.is_empty());
+            }
+            FileOpEvent::Progress { .. } => panic!("expected finished event"),
+        }
+        assert!(!dst_dir.join("a.txt").exists());
     }
 
     #[test]

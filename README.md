@@ -13,6 +13,12 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
   directory child list preview with hidden-file awareness, EXIF-oriented image
   previews downsampled in the background, binary/large-file fallbacks
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
+  - Multi-select (`Space`, `v` range select, `Ctrl/Cmd+a` toggle-all) for batch
+    copy, move, and recycle-bin delete
+  - Background file operation worker with status-bar progress and cancel
+- Developer bridge: copy full path/name to clipboard, open a terminal in the
+  current or selected directory, reveal items in Finder/Explorer
+- Built-in right-click context menu covering common actions
 - Drive/volume switcher, hidden-file toggle, incremental filter
 - Smooth edge scrolling and collapsible breadcrumbs for deep paths
 - CJK fonts loaded from system fonts on Windows, macOS, and Linux
@@ -26,16 +32,24 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `l` / `Enter` / `o` | open (enter directory / launch file) |
 | `g g` / `G` | top / bottom |
 | `Ctrl+d` / `Ctrl+u` | half-page down / up |
-| `y` / `x` / `p` | yank / cut / paste |
-| `d` | delete (recycle bin, with confirmation) |
+| `Space` | toggle mark and move down |
+| `v` | toggle range selection from the anchor |
+| `Ctrl/Cmd+a` | select all visible / deselect all |
+| `y` / `x` / `p` | yank / cut / paste (marked items, else current) |
+| `d` | delete to recycle bin with confirmation (supports batch) |
 | `r` | rename |
 | `a` / `A` | new file / new folder |
+| `c` / `C` | copy full path / file name |
+| `T` | open terminal in current directory |
+| `E` | reveal selection in Finder / Explorer / system file manager |
 | `.` | toggle hidden files |
 | `\` | toggle 2-pane / 3-pane Miller columns |
 | `/` | filter, `Enter`/arrows leave the input, `Esc` to clear |
+| `Esc` | clear marks/range selection first, then filter/status |
 | `Ctrl+r` | refresh |
 
-Mouse: click to select, double-click to open.
+Mouse: click to select, double-click to open, right-click for the built-in
+context menu.
 
 ## Build
 
@@ -94,7 +108,6 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Multi-select and batch operations
 - Tabs, bookmarks, trash view
 - Archive browsing (zip/tar)
 - Themes and config file
