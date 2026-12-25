@@ -163,6 +163,17 @@ impl Keymap {
             Key::Y if unmodified => Some(Action::Yank { cut: false }),
             Key::X if unmodified => Some(Action::Yank { cut: true }),
             Key::P if unmodified => Some(Action::Paste),
+            Key::C if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::Yank { cut: false })
+            }
+            Key::X if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::Yank { cut: true })
+            }
+            Key::V if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::Paste)
+            }
+            Key::U if unmodified => Some(Action::Undo),
+            Key::E if unmodified => Some(Action::ExtractArchive),
             Key::D if unmodified => Some(Action::RequestDelete),
             Key::R if unmodified => Some(Action::StartRename),
             Key::A if ctrl && !modifiers.alt => Some(Action::SelectAll),
@@ -235,6 +246,8 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "yank" => Action::Yank { cut: false },
         "cut" => Action::Yank { cut: true },
         "paste" => Action::Paste,
+        "undo" => Action::Undo,
+        "extract_archive" => Action::ExtractArchive,
         "request_delete" => Action::RequestDelete,
         "start_rename" => Action::StartRename,
         "start_new_file" => Action::StartNew { dir: false },
@@ -275,6 +288,8 @@ pub fn action_name(action: &Action) -> Option<&'static str> {
         Action::Yank { cut: false } => "yank",
         Action::Yank { cut: true } => "cut",
         Action::Paste => "paste",
+        Action::Undo => "undo",
+        Action::ExtractArchive => "extract_archive",
         Action::RequestDelete => "request_delete",
         Action::StartRename => "start_rename",
         Action::StartNew { dir: false } => "start_new_file",
@@ -543,7 +558,10 @@ mod tests {
             Some(Action::RevealInSystem(None))
         );
         assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), Some(Action::NewTab));
-        assert_eq!(map.resolve(Key::E, Modifiers::NONE, 5), None);
+        assert_eq!(
+            map.resolve(Key::E, Modifiers::NONE, 5),
+            Some(Action::ExtractArchive)
+        );
     }
 
     #[test]
@@ -669,6 +687,65 @@ mod tests {
         assert_eq!(
             map.resolve(Key::B, Modifiers::SHIFT, 5),
             Some(Action::OpenBookmarks)
+        );
+    }
+
+    #[test]
+    fn clipboard_undo_and_extract_shortcuts() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::C, Modifiers::COMMAND, 5),
+            Some(Action::Yank { cut: false })
+        );
+        assert_eq!(
+            map.resolve(Key::X, Modifiers::CTRL, 5),
+            Some(Action::Yank { cut: true })
+        );
+        assert_eq!(
+            map.resolve(Key::V, Modifiers::COMMAND, 5),
+            Some(Action::Paste)
+        );
+        assert_eq!(map.resolve(Key::C, Modifiers::CTRL | Modifiers::SHIFT, 5), None);
+        assert_eq!(map.resolve(Key::X, Modifiers::CTRL | Modifiers::ALT, 5), None);
+        assert_eq!(map.resolve(Key::V, Modifiers::CTRL | Modifiers::SHIFT, 5), None);
+        assert_eq!(map.resolve(Key::U, Modifiers::NONE, 5), Some(Action::Undo));
+        assert_eq!(
+            map.resolve(Key::E, Modifiers::NONE, 5),
+            Some(Action::ExtractArchive)
+        );
+    }
+
+    #[test]
+    fn config_overrides_yank_suppresses_default_ctrl_c_and_new_actions_parse() {
+        let mut keys = BTreeMap::new();
+        keys.insert("yank".to_owned(), "c".to_owned());
+        keys.insert("undo".to_owned(), "Ctrl+z".to_owned());
+        keys.insert("extract_archive".to_owned(), "Alt+e".to_owned());
+        let mut map = Keymap::with_keys(&keys);
+        assert_eq!(
+            map.resolve(Key::C, Modifiers::NONE, 5),
+            Some(Action::Yank { cut: false })
+        );
+        assert_eq!(map.resolve(Key::C, Modifiers::COMMAND, 5), None);
+        assert_eq!(
+            map.resolve(Key::Z, Modifiers::CTRL, 5),
+            Some(Action::Undo)
+        );
+        assert_eq!(map.resolve(Key::U, Modifiers::NONE, 5), None);
+        assert_eq!(
+            map.resolve(Key::E, Modifiers::ALT, 5),
+            Some(Action::ExtractArchive)
+        );
+        assert_eq!(map.resolve(Key::E, Modifiers::NONE, 5), None);
+        assert_eq!(action_from_name("undo"), Some(Action::Undo));
+        assert_eq!(
+            action_from_name("extract_archive"),
+            Some(Action::ExtractArchive)
+        );
+        assert_eq!(action_name(&Action::Undo), Some("undo"));
+        assert_eq!(
+            action_name(&Action::ExtractArchive),
+            Some("extract_archive")
         );
     }
 }

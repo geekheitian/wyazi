@@ -1,9 +1,10 @@
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use image::ImageDecoder;
 
+use crate::archive;
 use crate::fs_util::{self, Entry, Kind};
 
 const MAX_TEXT: u64 = 512 * 1024;
@@ -23,6 +24,12 @@ pub struct DirPreviewItem {
 
 pub enum PreviewData {
     Dir {
+        total: usize,
+        entries: Vec<DirPreviewItem>,
+        truncated: bool,
+    },
+    Archive {
+        format: &'static str,
         total: usize,
         entries: Vec<DirPreviewItem>,
         truncated: bool,
@@ -56,6 +63,12 @@ pub enum Preview {
         entries: Vec<DirPreviewItem>,
         truncated: bool,
     },
+    Archive {
+        format: &'static str,
+        total: usize,
+        entries: Vec<DirPreviewItem>,
+        truncated: bool,
+    },
     Text {
         content: String,
         language: &'static str,
@@ -84,6 +97,17 @@ impl Preview {
                 entries,
                 truncated,
             } => Preview::Dir {
+                total,
+                entries,
+                truncated,
+            },
+            PreviewData::Archive {
+                format,
+                total,
+                entries,
+                truncated,
+            } => Preview::Archive {
+                format,
                 total,
                 entries,
                 truncated,
@@ -178,6 +202,131 @@ impl Previewer for DirPreviewer {
     }
 }
 
+pub struct ArchivePreviewer;
+
+impl Previewer for ArchivePreviewer {
+    fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData> {
+        if entry.kind != Kind::File {
+            return None;
+        }
+        let kind = archive::detect_archive_kind(&entry.path)?;
+        let listed = match archive::list_archive_dir(&entry.path, "", show_hidden) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Some(PreviewData::Error(format!(
+                    "无法读取压缩包: {err}"
+                )));
+            }
+        };
+        let mut truncated = listed.len() > MAX_DIR_SCAN;
+        let total = listed.len().min(MAX_DIR_SCAN);
+        if listed.len() > MAX_DIR_PREVIEW_ITEMS {
+            truncated = true;
+        }
+        let entries = listed
+            .into_iter()
+            .take(MAX_DIR_PREVIEW_ITEMS)
+            .map(|entry| DirPreviewItem {
+                name: entry.name,
+                kind: entry.kind,
+            })
+            .collect();
+        Some(PreviewData::Archive {
+            format: kind.label(),
+            total,
+            entries,
+            truncated,
+        })
+    }
+}
+
+pub fn preview_archive_entry(
+    archive_path: &Path,
+    entry: &Entry,
+    show_hidden: bool,
+) -> PreviewData {
+    let inner = entry.path.to_string_lossy().replace('\\', "/");
+    if entry.is_dir() {
+        return match archive::preview_archive_dir(
+            archive_path,
+            &inner,
+            show_hidden,
+        ) {
+            Ok(children) => {
+                let total = children.len();
+                let truncated = total > MAX_DIR_PREVIEW_ITEMS;
+                let entries = children
+                    .into_iter()
+                    .take(MAX_DIR_PREVIEW_ITEMS)
+                    .map(|child| DirPreviewItem {
+                        name: child.name,
+                        kind: child.kind,
+                    })
+                    .collect();
+                PreviewData::Dir {
+                    total,
+                    entries,
+                    truncated,
+                }
+            }
+            Err(err) => PreviewData::Error(format!("无法读取压缩包目录: {err}")),
+        };
+    }
+    if is_image(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            MAX_IMAGE,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => match load_image_bytes(&bytes) {
+                Ok((width, height, orig_width, orig_height, rgba)) => {
+                    PreviewData::Image {
+                        width,
+                        height,
+                        orig_width,
+                        orig_height,
+                        rgba,
+                    }
+                }
+                Err(err) => PreviewData::Error(format!("图片加载失败: {err}")),
+            },
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
+    match archive::read_archive_file_bounded(archive_path, &inner, MAX_TEXT) {
+        Ok(archive::BoundedRead::Bytes(bytes)) => {
+            preview_text_bytes(&entry.path, &bytes, entry.size)
+        }
+        Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+            size,
+            reason: "文件过大",
+        },
+        Err(err) => PreviewData::Error(err.to_string()),
+    }
+}
+
+fn preview_text_bytes(path: &Path, bytes: &[u8], reported_size: u64) -> PreviewData {
+    let size = reported_size.max(bytes.len() as u64);
+    let Some((content, encoding)) = decode_text_bytes(bytes) else {
+        return PreviewData::Binary { size };
+    };
+    if exceeds_layout_limits(&content) {
+        return PreviewData::TooLarge {
+            size: reported_size.max(content.len() as u64),
+            reason: "单行过长或行数过多",
+        };
+    }
+    PreviewData::Text {
+        content,
+        language: language_for(path),
+        encoding,
+    }
+}
+
 fn classify_kind(path: &Path, meta: Option<&std::fs::Metadata>) -> Kind {
     match meta.map(std::fs::Metadata::file_type) {
         Some(ft) if ft.is_symlink() => {
@@ -228,7 +377,23 @@ fn load_image(
         .map_err(|err| err.to_string())?
         .with_guessed_format()
         .map_err(|err| err.to_string())?;
-    let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    let decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    finish_decoded_image(decoder)
+}
+
+fn load_image_bytes(
+    bytes: &[u8],
+) -> Result<(usize, usize, u32, u32, Vec<u8>), String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
+    let decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    finish_decoded_image(decoder)
+}
+
+fn finish_decoded_image(
+    mut decoder: impl ImageDecoder,
+) -> Result<(usize, usize, u32, u32, Vec<u8>), String> {
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -278,6 +443,7 @@ impl PreviewPipeline {
     pub fn default_pipeline() -> Self {
         Self::new(vec![
             Box::new(DirPreviewer),
+            Box::new(ArchivePreviewer),
             Box::new(ImagePreviewer),
             Box::new(TextPreviewer),
         ])
@@ -316,20 +482,7 @@ fn load_file_data(path: &Path, size: u64) -> PreviewData {
             reason: "文件过大",
         };
     }
-    let Some((content, encoding)) = decode_text_bytes(&bytes) else {
-        return PreviewData::Binary { size };
-    };
-    if exceeds_layout_limits(&content) {
-        return PreviewData::TooLarge {
-            size: size.max(content.len() as u64),
-            reason: "单行过长或行数过多",
-        };
-    }
-    PreviewData::Text {
-        content,
-        language: language_for(path),
-        encoding,
-    }
+    preview_text_bytes(path, &bytes, size)
 }
 
 fn decode_text_bytes(bytes: &[u8]) -> Option<(String, &'static str)> {
@@ -428,6 +581,7 @@ pub struct PreviewKey {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub show_hidden: bool,
+    pub archive: Option<PathBuf>,
 }
 
 impl PreviewKey {
@@ -437,7 +591,13 @@ impl PreviewKey {
             size: entry.size,
             modified: entry.modified,
             show_hidden,
+            archive: None,
         }
+    }
+
+    pub fn with_archive(mut self, archive: Option<&Path>) -> Self {
+        self.archive = archive.map(Path::to_path_buf);
+        self
     }
 }
 
@@ -485,8 +645,10 @@ impl PreviewCache {
     }
 
     pub fn invalidate_dir(&mut self, dir: &Path) {
-        self.entries
-            .retain(|(key, _)| key.path.parent() != Some(dir));
+        self.entries.retain(|(key, _)| {
+            key.path.parent() != Some(dir)
+                && key.archive.as_deref().and_then(Path::parent) != Some(dir)
+        });
     }
 }
 
@@ -654,18 +816,21 @@ mod tests {
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         let key_b = PreviewKey {
             path: PathBuf::from("/tmp/b.txt"),
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         let key_c = PreviewKey {
             path: PathBuf::from("/tmp/c.txt"),
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 2 });
@@ -686,6 +851,7 @@ mod tests {
             size: 4,
             modified,
             show_hidden: false,
+            archive: None,
         };
         cache.insert(key.clone(), Preview::Binary { size: 4 });
         assert!(cache.get(&key).is_some());
@@ -711,18 +877,21 @@ mod tests {
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         let key_b = PreviewKey {
             path: dir.join("b.txt"),
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         let key_other = PreviewKey {
             path: PathBuf::from("/tmp/other/c.txt"),
             size: 1,
             modified: None,
             show_hidden: false,
+            archive: None,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 1 });
@@ -897,6 +1066,136 @@ mod tests {
                 assert_eq!(rgba.len(), width * height * 4);
             }
             _ => panic!("expected image preview"),
+        }
+    }
+
+    fn inner_entry(name: &str, inner: &str, kind: Kind) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: PathBuf::from(inner),
+            kind,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn archive_previewer_previews_zip_and_tar_gz() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        crate::archive::test_helpers::write_zip(
+            &zip_path,
+            &[("a.txt", b"a"), ("dir/b.txt", b"b")],
+        );
+        let pipeline = PreviewPipeline::default_pipeline();
+        match pipeline.preview(&file_entry(&zip_path), false) {
+            Some(PreviewData::Archive {
+                format,
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(format, "ZIP");
+                assert_eq!(total, 2);
+                assert!(!truncated);
+                let names: Vec<&str> =
+                    entries.iter().map(|item| item.name.as_str()).collect();
+                assert_eq!(names, vec!["dir", "a.txt"]);
+                assert_eq!(entries[0].kind, Kind::Dir);
+            }
+            _ => panic!("expected archive preview"),
+        }
+
+        let tgz_path = tmp.path().join("bundle.tar.gz");
+        crate::archive::test_helpers::write_tar_gz(
+            &tgz_path,
+            &[("top.txt", b"t"), ("sub/x.txt", b"x")],
+        );
+        match pipeline.preview(&file_entry(&tgz_path), false) {
+            Some(PreviewData::Archive {
+                format,
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(format, "TAR.GZ");
+                assert_eq!(total, 2);
+                assert!(!truncated);
+                let names: Vec<&str> =
+                    entries.iter().map(|item| item.name.as_str()).collect();
+                assert_eq!(names, vec!["sub", "top.txt"]);
+            }
+            _ => panic!("expected tar.gz archive preview"),
+        }
+    }
+
+    #[test]
+    fn preview_archive_entry_reads_dirs_utf8_gbk_and_binary() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("texts.zip");
+        crate::archive::test_helpers::write_zip(
+            &zip_path,
+            &[
+                ("dir/note.txt", "你好 UTF-8".as_bytes()),
+                ("dir/gbk.txt", &[0xC4, 0xE3, 0xBA, 0xC3]),
+                ("dir/bin.dat", &[0u8, 1, 2, 3]),
+            ],
+        );
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("dir", "dir", Kind::Dir),
+            false,
+        ) {
+            PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            } => {
+                assert_eq!(total, 3);
+                assert!(!truncated);
+                let names: Vec<&str> =
+                    entries.iter().map(|item| item.name.as_str()).collect();
+                assert_eq!(names, vec!["bin.dat", "gbk.txt", "note.txt"]);
+            }
+            _ => panic!("expected inner dir preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("note.txt", "dir/note.txt", Kind::File),
+            false,
+        ) {
+            PreviewData::Text {
+                content,
+                language,
+                encoding,
+            } => {
+                assert_eq!(content, "你好 UTF-8");
+                assert_eq!(language, "txt");
+                assert_eq!(encoding, "UTF-8");
+            }
+            _ => panic!("expected utf-8 text preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("gbk.txt", "dir/gbk.txt", Kind::File),
+            false,
+        ) {
+            PreviewData::Text {
+                content, encoding, ..
+            } => {
+                assert_eq!(content, "你好");
+                assert_eq!(encoding, "GB18030");
+            }
+            _ => panic!("expected gbk text preview"),
+        }
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("bin.dat", "dir/bin.dat", Kind::File),
+            false,
+        ) {
+            PreviewData::Binary { size } => assert_eq!(size, 4),
+            _ => panic!("expected binary preview"),
         }
     }
 }

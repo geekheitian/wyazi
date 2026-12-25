@@ -3,11 +3,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs_util::Entry;
+use crate::vfs::VfsLocation;
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Tab {
     pub id: u64,
+    pub location: VfsLocation,
+    /// Local fallback directory, kept in sync with `location`.
     pub cwd: PathBuf,
     pub entries: Vec<Entry>,
     /// Indices into `entries`, after filtering.
@@ -20,7 +23,7 @@ pub struct Tab {
     pub loaded_show_hidden: Option<bool>,
     pub dir_req_id: u64,
     pub pending_select_path: Option<PathBuf>,
-    pub parent_cwd: Option<PathBuf>,
+    pub parent_location: Option<VfsLocation>,
     pub parent_entries: Vec<Entry>,
     pub parent_loading: bool,
     pub parent_req_id: u64,
@@ -35,6 +38,7 @@ impl Tab {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
+            location: VfsLocation::Local(cwd.clone()),
             cwd,
             entries: Vec::new(),
             visible: Vec::new(),
@@ -46,7 +50,7 @@ impl Tab {
             loaded_show_hidden: None,
             dir_req_id: 0,
             pending_select_path: None,
-            parent_cwd: None,
+            parent_location: None,
             parent_entries: Vec::new(),
             parent_loading: false,
             parent_req_id: 0,
@@ -57,10 +61,11 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        self.cwd
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.cwd.display().to_string())
+        self.location.title()
+    }
+
+    pub fn local_dir(&self) -> Option<&std::path::Path> {
+        self.location.local_dir()
     }
 
     pub fn recompute_visible(&mut self) {

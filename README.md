@@ -21,6 +21,12 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
   - Multi-select (`Space`, `v` range select, `Ctrl/Cmd+a` toggle-all) for batch
     copy, move, and recycle-bin delete
+  - System file clipboard interop: copy files with `y` / `Ctrl/Cmd+c` and paste
+    into Finder/Explorer or other apps; paste external files with `p` / `Ctrl/Cmd+v`
+  - Lightweight undo (`u`) for rename and single/batch move (up to 20 steps,
+    with destination safety checks)
+  - Archive VFS: preview, read-only browse (`l`), and safe async extraction (`e`)
+    for `.zip`, `.tar`, `.tar.gz`, and `.tgz` (Zip Slip/symlink/bomb guards)
   - Background file operation worker with status-bar progress and cancel
 - Developer bridge: copy full path/name to clipboard, open a terminal in the
   current or selected directory, reveal items in Finder/Explorer
@@ -42,6 +48,9 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `v` | toggle range selection from the anchor |
 | `Ctrl/Cmd+a` | select all visible / deselect all |
 | `y` / `x` / `p` | yank / cut / paste (marked items, else current) |
+| `Ctrl/Cmd+c` / `Ctrl/Cmd+x` / `Ctrl/Cmd+v` | copy / cut / paste (interoperates with the system file clipboard on copy/paste) |
+| `u` | undo last rename or move |
+| `e` | extract archive (whole archive in local view, or selected/marked entries inside an archive) |
 | `d` | delete to recycle bin with confirmation (supports batch) |
 | `r` | rename |
 | `a` / `A` | new file / new folder |
@@ -85,6 +94,11 @@ toggle_three_pane = "\\"
 open_history = "z"
 open_bookmarks = "b"
 toggle_bookmark = "B"
+yank = "y"
+cut = "x"
+paste = "p"
+undo = "u"
+extract_archive = "e"
 ```
 
 Key values support single keys such as `j`, `G`, `Space`, `\` and modifier
@@ -158,7 +172,5 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- System file clipboard interop (Finder / Explorer)
-- Lightweight undo for rename and move operations
-- Archive browsing (zip/tar)
 - Markdown rendering and lightweight Office preview (docx/xlsx/pptx)
+- Native drag and drop, PDF preview, and multimedia previews (v0.4 roadmap)

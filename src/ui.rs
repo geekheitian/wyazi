@@ -4,6 +4,7 @@ use egui::{Align2, Color32, FontId, Key, Sense};
 
 use crate::action::Action;
 use crate::app::{App, Dialog, Picker};
+use crate::archive;
 use crate::config::ThemeMode;
 use crate::fs_util::{self, Kind};
 use crate::history;
@@ -11,6 +12,7 @@ use crate::preview::{
     DirPreviewItem, MAX_DIR_PREVIEW_ITEMS, MAX_DIR_SCAN, Preview,
 };
 use crate::theme::ThemePalette;
+use crate::vfs::VfsLocation;
 
 const META_WIDTH: f32 = 140.0;
 const THREE_PANE_MIN_WIDTH: f32 = 960.0;
@@ -339,6 +341,7 @@ fn handle_input(
 
 fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let cwd = app.active_tab().cwd.clone();
+    let location = app.active_tab().location.clone();
     let drives = app.drives.clone();
     let show_hidden = app.show_hidden;
     let three_pane = app.three_pane;
@@ -356,7 +359,7 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             let short = truncate_tab_title(&tab.title(), 24);
             (
                 format!("{}: {short}", index + 1),
-                tab.cwd.display().to_string(),
+                tab.location.display_path(),
                 index == app.active_tab,
             )
         })
@@ -436,8 +439,17 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             let crumbs_budget = (available - controls_budget).max(60.0);
             let max_segments =
                 ((crumbs_budget / 90.0).floor() as usize).max(2);
-            let mut parts: Vec<PathBuf> =
-                cwd.ancestors().map(Path::to_path_buf).collect();
+            let mut parts: Vec<PathBuf> = match &location {
+                VfsLocation::Local(dir) => {
+                    dir.ancestors().map(Path::to_path_buf).collect()
+                }
+                VfsLocation::Archive { archive, .. } => archive
+                    .parent()
+                    .map(|parent| {
+                        parent.ancestors().map(Path::to_path_buf).collect()
+                    })
+                    .unwrap_or_default(),
+            };
             parts.retain(|p| !p.as_os_str().is_empty());
             parts.reverse();
             let segments = collapse_breadcrumbs(&parts, max_segments);
@@ -473,6 +485,52 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                             }
                             BreadcrumbSegment::Ellipsis => {
                                 ui.label(egui::RichText::new("…").weak());
+                            }
+                        }
+                    }
+                    if let VfsLocation::Archive { archive, inner } = &location {
+                        if !segments.is_empty() {
+                            ui.label(egui::RichText::new("›").weak());
+                        }
+                        let archive_name = archive
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| archive.display().to_string());
+                        if ui
+                            .link(
+                                egui::RichText::new(format!("📦 {archive_name}"))
+                                    .monospace(),
+                            )
+                            .clicked()
+                        {
+                            panel_actions.push(Action::JumpToLocation(
+                                VfsLocation::Archive {
+                                    archive: archive.clone(),
+                                    inner: String::new(),
+                                },
+                            ));
+                        }
+                        let mut cumulative = String::new();
+                        for segment in
+                            inner.split('/').filter(|s| !s.is_empty())
+                        {
+                            ui.label(egui::RichText::new("›").weak());
+                            if !cumulative.is_empty() {
+                                cumulative.push('/');
+                            }
+                            cumulative.push_str(segment);
+                            if ui
+                                .link(
+                                    egui::RichText::new(segment).monospace(),
+                                )
+                                .clicked()
+                            {
+                                panel_actions.push(Action::JumpToLocation(
+                                    VfsLocation::Archive {
+                                        archive: archive.clone(),
+                                        inner: cumulative.clone(),
+                                    },
+                                ));
                             }
                         }
                     }
@@ -607,7 +665,7 @@ fn status_bar(
         ui.horizontal(|ui| {
             if app.status.is_empty() {
                 ui.weak(
-                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · d 删除 · r 重命名 · a 新建 · Space 标记 · . 隐藏 · / 过滤",
+                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · u 撤销 · e 解压 · d 删除 · r 重命名 · a 新建 · Space 标记 · . 隐藏 · / 过滤",
                 );
             } else {
                 let color = if app.status_error {
@@ -616,6 +674,12 @@ fn status_bar(
                     palette.status_color
                 };
                 ui.colored_label(color, &app.status);
+            }
+            if app.active_tab().location.is_archive() {
+                ui.label(
+                    egui::RichText::new("[压缩包只读]")
+                        .color(palette.badge_color),
+                );
             }
             if let Some(yank) = &app.yank {
                 ui.label(
@@ -694,7 +758,7 @@ fn parent_panel(
             if tab.parent_loading && tab.parent_entries.is_empty() {
                 return;
             }
-            if tab.parent_cwd.is_none() {
+            if tab.parent_location.is_none() {
                 ui.weak("无上级目录");
                 return;
             }
@@ -712,7 +776,18 @@ fn parent_panel(
                     |ui, range| {
                         for row in range {
                             let entry = &tab.parent_entries[row];
-                            let is_current = entry.path == tab.cwd;
+                            let is_current = match &tab.location {
+                                VfsLocation::Local(current) => {
+                                    entry.path == *current
+                                }
+                                VfsLocation::Archive { archive, inner } => {
+                                    if inner.is_empty() {
+                                        entry.path == *archive
+                                    } else {
+                                        entry.path == Path::new(inner)
+                                    }
+                                }
+                            };
                             let width = ui.available_width();
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(width, row_height),
@@ -735,9 +810,26 @@ fn parent_panel(
                                 font_size,
                             );
                             if entry.is_dir() && resp.clicked() {
-                                actions.push(Action::JumpTo(
-                                    entry.path.clone(),
-                                ));
+                                match &tab.parent_location {
+                                    Some(VfsLocation::Archive {
+                                        archive,
+                                        ..
+                                    }) => {
+                                        let inner = entry
+                                            .path
+                                            .to_string_lossy()
+                                            .replace('\\', "/");
+                                        actions.push(Action::JumpToLocation(
+                                            VfsLocation::Archive {
+                                                archive: archive.clone(),
+                                                inner,
+                                            },
+                                        ));
+                                    }
+                                    _ => actions.push(Action::JumpTo(
+                                        entry.path.clone(),
+                                    )),
+                                }
                             }
                         }
                     },
@@ -803,6 +895,38 @@ fn preview_panel(
                     }
                     if entries.is_empty() {
                         ui.weak("空目录");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for item in entries {
+                                    paint_dir_preview_row(
+                                        ui,
+                                        item,
+                                        palette,
+                                        font_size,
+                                        row_height,
+                                    );
+                                }
+                                if *truncated {
+                                    ui.weak(format!(
+                                        "… 仅展示前 {MAX_DIR_PREVIEW_ITEMS} 项"
+                                    ));
+                                }
+                            });
+                    }
+                }
+                Some(Preview::Archive {
+                    format,
+                    total,
+                    entries,
+                    truncated,
+                }) => {
+                    ui.label(format!(
+                        "{format} 压缩包 · {total} 项（l 浏览 / e 解压）"
+                    ));
+                    if entries.is_empty() {
+                        ui.weak("空压缩包");
                     } else {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -912,6 +1036,7 @@ fn file_list(
     row_height: f32,
 ) {
     let tab = app.active_tab();
+    let in_archive = tab.location.is_archive();
     let current_page_step = app.page_step;
     let has_yank = app.yank.is_some();
     egui::CentralPanel::default().show(ui, |ui| {
@@ -977,9 +1102,30 @@ fn file_list(
                     }
                 }
                 resp.context_menu(|ui| {
+                    if in_archive {
+                        if ui.button("打开").clicked() {
+                            ui.close();
+                            actions.push(Action::EnterSelected);
+                        }
+                        if ui.button("提取到外部目录 (e)").clicked() {
+                            ui.close();
+                            actions.push(Action::ExtractArchive);
+                        }
+                        return;
+                    }
                     if ui.button("打开").clicked() {
                         ui.close();
                         actions.push(Action::EnterSelected);
+                    }
+                    if archive::is_archive_path(&entry_path) && !entry_is_dir {
+                        if ui.button("进入压缩包浏览 (l)").clicked() {
+                            ui.close();
+                            actions.push(Action::EnterSelected);
+                        }
+                        if ui.button("解压到当前目录 (e)").clicked() {
+                            ui.close();
+                            actions.push(Action::ExtractArchive);
+                        }
                     }
                     ui.separator();
                     if ui.button("复制 (y)").clicked() {

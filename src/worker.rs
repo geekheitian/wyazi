@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use crate::archive;
 use crate::fs_util::{self, Entry};
 use crate::preview::{PreviewData, PreviewKey, PreviewPipeline};
+use crate::vfs::{self, VfsLocation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirTarget {
@@ -16,7 +18,7 @@ pub enum DirTarget {
 pub struct DirRequest {
     pub req_id: u64,
     pub tab_id: u64,
-    pub path: PathBuf,
+    pub location: VfsLocation,
     pub show_hidden: bool,
     pub target: DirTarget,
     pub ctx: Option<egui::Context>,
@@ -25,7 +27,7 @@ pub struct DirRequest {
 pub struct DirResponse {
     pub req_id: u64,
     pub tab_id: u64,
-    pub path: PathBuf,
+    pub location: VfsLocation,
     pub target: DirTarget,
     pub result: io::Result<Vec<Entry>>,
 }
@@ -81,11 +83,11 @@ fn dir_worker_loop(rx: Receiver<DirRequest>, tx: Sender<DirResponse>) {
                 .retain(|queued| (queued.tab_id, queued.target) != key);
             request = newest;
         }
-        let result = fs_util::read_dir(&request.path, request.show_hidden);
+        let result = vfs::list_dir(&request.location, request.show_hidden);
         let response = DirResponse {
             req_id: request.req_id,
             tab_id: request.tab_id,
-            path: request.path,
+            location: request.location,
             target: request.target,
             result,
         };
@@ -103,6 +105,7 @@ pub struct PreviewRequest {
     pub entry: Entry,
     pub key: PreviewKey,
     pub show_hidden: bool,
+    pub archive_source: Option<PathBuf>,
     pub ctx: Option<egui::Context>,
 }
 
@@ -149,9 +152,18 @@ fn preview_worker_loop(
         while let Ok(next) = rx.try_recv() {
             request = next;
         }
-        let data = pipeline
-            .preview(&request.entry, request.show_hidden)
-            .unwrap_or_else(|| PreviewData::Error("没有可用的预览器".to_owned()));
+        let data = match &request.archive_source {
+            Some(archive_path) => crate::preview::preview_archive_entry(
+                archive_path,
+                &request.entry,
+                request.show_hidden,
+            ),
+            None => pipeline
+                .preview(&request.entry, request.show_hidden)
+                .unwrap_or_else(|| {
+                    PreviewData::Error("没有可用的预览器".to_owned())
+                }),
+        };
         let response = PreviewResponse {
             req_id: request.req_id,
             key: request.key,
@@ -171,6 +183,12 @@ pub enum FileOpKind {
     Copy { srcs: Vec<PathBuf>, dest_dir: PathBuf },
     Move { srcs: Vec<PathBuf>, dest_dir: PathBuf },
     Trash { paths: Vec<PathBuf> },
+    UndoMove { pairs: Vec<(PathBuf, PathBuf)> },
+    ExtractArchive {
+        archive: PathBuf,
+        inner_targets: Vec<String>,
+        dest_dir: PathBuf,
+    },
 }
 
 impl FileOpKind {
@@ -178,6 +196,8 @@ impl FileOpKind {
         match self {
             Self::Copy { .. } | Self::Move { .. } => "粘贴",
             Self::Trash { .. } => "删除",
+            Self::UndoMove { .. } => "撤销移动",
+            Self::ExtractArchive { .. } => "解压",
         }
     }
 
@@ -185,6 +205,10 @@ impl FileOpKind {
         match self {
             Self::Copy { srcs, .. } | Self::Move { srcs, .. } => srcs.len(),
             Self::Trash { paths } => paths.len(),
+            Self::UndoMove { pairs } => pairs.len(),
+            Self::ExtractArchive { inner_targets, .. } => {
+                inner_targets.len().max(1)
+            }
         }
     }
 }
@@ -211,6 +235,7 @@ pub enum FileOpEvent {
         cancelled: bool,
         errors: Vec<String>,
         clear_yank: bool,
+        moved_pairs: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -270,25 +295,40 @@ fn file_op_worker_loop(rx: Receiver<FileOpRequest>, tx: Sender<FileOpEvent>) {
             tx: &tx,
             ctx: &request.ctx,
         };
-        let (completed, skipped, cancelled, errors, clear_yank) = match &request.kind {
-            FileOpKind::Copy { srcs, dest_dir } => process_transfer(
-                srcs,
-                dest_dir,
-                false,
-                &request.cancel,
-                &progress,
-            ),
-            FileOpKind::Move { srcs, dest_dir } => process_transfer(
-                srcs,
-                dest_dir,
-                true,
-                &request.cancel,
-                &progress,
-            ),
-            FileOpKind::Trash { paths } => {
-                process_trash(paths, &request.cancel, &progress)
-            }
-        };
+        let (completed, skipped, cancelled, errors, clear_yank, moved_pairs) =
+            match &request.kind {
+                FileOpKind::Copy { srcs, dest_dir } => process_transfer(
+                    srcs,
+                    dest_dir,
+                    false,
+                    &request.cancel,
+                    &progress,
+                ),
+                FileOpKind::Move { srcs, dest_dir } => process_transfer(
+                    srcs,
+                    dest_dir,
+                    true,
+                    &request.cancel,
+                    &progress,
+                ),
+                FileOpKind::Trash { paths } => {
+                    process_trash(paths, &request.cancel, &progress)
+                }
+                FileOpKind::UndoMove { pairs } => {
+                    process_undo_move(pairs, &request.cancel, &progress)
+                }
+                FileOpKind::ExtractArchive {
+                    archive,
+                    inner_targets,
+                    dest_dir,
+                } => process_extract(
+                    archive,
+                    inner_targets,
+                    dest_dir,
+                    &request.cancel,
+                    &progress,
+                ),
+            };
         let event = FileOpEvent::Finished {
             task_id: request.task_id,
             label,
@@ -297,6 +337,7 @@ fn file_op_worker_loop(rx: Receiver<FileOpRequest>, tx: Sender<FileOpEvent>) {
             cancelled,
             errors,
             clear_yank,
+            moved_pairs,
         };
         if tx.send(event).is_err() {
             break;
@@ -307,18 +348,28 @@ fn file_op_worker_loop(rx: Receiver<FileOpRequest>, tx: Sender<FileOpEvent>) {
     }
 }
 
+type OpOutcome = (
+    usize,
+    usize,
+    bool,
+    Vec<String>,
+    bool,
+    Vec<(PathBuf, PathBuf)>,
+);
+
 fn process_transfer(
     srcs: &[PathBuf],
     dest_dir: &Path,
     cut: bool,
     cancel: &AtomicBool,
     progress: &OpProgress<'_>,
-) -> (usize, usize, bool, Vec<String>, bool) {
+) -> OpOutcome {
     let total = srcs.len();
     let mut completed = 0usize;
     let mut skipped = 0usize;
     let mut cancelled = false;
     let mut errors = Vec::new();
+    let mut moved_pairs = Vec::new();
     for src in srcs {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -360,7 +411,12 @@ fn process_transfer(
             fs_util::copy_recursive_cancellable(src, &dest, cancel)
         };
         match result {
-            Ok(()) => completed += 1,
+            Ok(()) => {
+                completed += 1;
+                if cut {
+                    moved_pairs.push((src.clone(), dest.clone()));
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 cancelled = true;
                 break;
@@ -368,14 +424,14 @@ fn process_transfer(
             Err(err) => errors.push(format!("{}: {err}", src.display())),
         }
     }
-    (completed, skipped, cancelled, errors, true)
+    (completed, skipped, cancelled, errors, true, moved_pairs)
 }
 
 fn process_trash(
     paths: &[PathBuf],
     cancel: &AtomicBool,
     progress: &OpProgress<'_>,
-) -> (usize, usize, bool, Vec<String>, bool) {
+) -> OpOutcome {
     let total = paths.len();
     let mut completed = 0usize;
     let mut cancelled = false;
@@ -395,7 +451,95 @@ fn process_trash(
             Err(err) => errors.push(format!("{}: {err}", path.display())),
         }
     }
-    (completed, 0, cancelled, errors, false)
+    (completed, 0, cancelled, errors, false, Vec::new())
+}
+
+fn process_undo_move(
+    pairs: &[(PathBuf, PathBuf)],
+    cancel: &AtomicBool,
+    progress: &OpProgress<'_>,
+) -> OpOutcome {
+    let total = pairs.len();
+    let mut completed = 0usize;
+    let mut cancelled = false;
+    let mut errors = Vec::new();
+    for (orig_src, moved_dst) in pairs.iter().rev() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let current_name = moved_dst
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| moved_dst.display().to_string());
+        progress.report(completed, total, current_name);
+        if std::fs::symlink_metadata(moved_dst).is_err() {
+            errors.push(format!(
+                "无法撤销移动：目标已不存在: {}",
+                moved_dst.display()
+            ));
+            continue;
+        }
+        if std::fs::symlink_metadata(orig_src).is_ok() {
+            errors.push(format!(
+                "无法撤销移动：原路径已被占用: {}",
+                orig_src.display()
+            ));
+            continue;
+        }
+        if !orig_src.parent().is_some_and(Path::is_dir) {
+            errors.push(format!(
+                "无法撤销移动：原目录不存在: {}",
+                orig_src.display()
+            ));
+            continue;
+        }
+        match fs_util::move_path_cancellable(moved_dst, orig_src, cancel) {
+            Ok(()) => completed += 1,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                cancelled = true;
+                break;
+            }
+            Err(err) => errors.push(format!("{}: {err}", moved_dst.display())),
+        }
+    }
+    (completed, 0, cancelled, errors, false, Vec::new())
+}
+
+fn process_extract(
+    archive: &Path,
+    inner_targets: &[String],
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    progress: &OpProgress<'_>,
+) -> OpOutcome {
+    let mut hook = |completed: usize, total: usize, name: &str| {
+        progress.report(completed, total, name.to_owned());
+    };
+    match archive::extract_archive_with_hook(
+        archive,
+        inner_targets,
+        dest_dir,
+        cancel,
+        &mut hook,
+    ) {
+        Ok(outcome) => (
+            outcome.completed,
+            outcome.skipped,
+            outcome.cancelled,
+            outcome.errors,
+            false,
+            Vec::new(),
+        ),
+        Err(err) => (
+            0,
+            0,
+            err.kind() == io::ErrorKind::Interrupted,
+            vec![err.to_string()],
+            false,
+            Vec::new(),
+        ),
+    }
 }
 
 fn same_directory(src_parent: Option<&Path>, cwd: &Path) -> bool {
@@ -465,7 +609,7 @@ mod tests {
         worker.submit(DirRequest {
             req_id: 7,
             tab_id: 42,
-            path: tmp.path().to_path_buf(),
+            location: VfsLocation::Local(tmp.path().to_path_buf()),
             show_hidden: false,
             target: DirTarget::Current,
             ctx: None,
@@ -495,6 +639,7 @@ mod tests {
             entry,
             key,
             show_hidden: false,
+            archive_source: None,
             ctx: None,
         });
         let response = worker
@@ -529,7 +674,7 @@ mod tests {
         app.handle_dir_response(DirResponse {
             req_id: stale_id,
             tab_id,
-            path: tmp.path().to_path_buf(),
+            location: VfsLocation::Local(tmp.path().to_path_buf()),
             target: DirTarget::Current,
             result: Ok(vec![junk]),
         });
@@ -541,7 +686,7 @@ mod tests {
         app.handle_dir_response(DirResponse {
             req_id: current,
             tab_id,
-            path: tmp.path().to_path_buf(),
+            location: VfsLocation::Local(tmp.path().to_path_buf()),
             target: DirTarget::Current,
             result: Ok(vec![fresh]),
         });

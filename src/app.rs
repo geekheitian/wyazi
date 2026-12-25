@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::action::Action;
+use crate::archive;
 use crate::bookmarks::BookmarkStore;
 use crate::config::{Config, ThemeMode};
 use crate::fs_util::{self, Entry};
@@ -15,8 +16,13 @@ use crate::keymap::Keymap;
 use crate::preview::{
     PREVIEW_CACHE_CAPACITY, Preview, PreviewCache, PreviewKey, PreviewPipeline,
 };
+use crate::sys_clipboard::{
+    FileClipboard, NoopFileClipboard, SystemFileClipboard,
+};
 use crate::tab::Tab;
 use crate::theme;
+use crate::undo::{UndoEntry, UndoStack};
+use crate::vfs::{self, VfsLocation};
 use crate::worker::{
     DirRequest, DirResponse, DirTarget, DirWorker, FileOpEvent, FileOpKind,
     FileOpRequest, FileOpWorker, PreviewRequest, PreviewResponse,
@@ -62,6 +68,7 @@ pub struct PendingPreview {
     pub req_id: u64,
     pub entry: Entry,
     pub cache_key: PreviewKey,
+    pub archive_source: Option<PathBuf>,
     pub due: Instant,
 }
 
@@ -127,6 +134,8 @@ pub struct App {
     pub status: String,
     pub status_error: bool,
     pub yank: Option<Yank>,
+    pub sys_clipboard: Arc<dyn FileClipboard>,
+    pub undo_stack: UndoStack,
     pub dialog: Option<Dialog>,
     pub dialog_error: Option<String>,
     pub dialog_focus: bool,
@@ -163,6 +172,7 @@ impl App {
         );
         let data_dir = fs_util::config_dir();
         let mut app = Self::with_storage(cwd, Some(data_dir));
+        app.sys_clipboard = Arc::new(SystemFileClipboard);
         app.ctx = Some(ctx.clone());
         theme::apply_theme(ctx, app.config.theme);
         app.ensure_watcher();
@@ -175,6 +185,16 @@ impl App {
     #[cfg(test)]
     pub(crate) fn with_cwd(cwd: PathBuf) -> Self {
         Self::with_storage(cwd, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clipboard(
+        cwd: PathBuf,
+        clipboard: Arc<dyn FileClipboard>,
+    ) -> Self {
+        let mut app = Self::with_storage(cwd, None);
+        app.sys_clipboard = clipboard;
+        app
     }
 
     pub(crate) fn with_storage(
@@ -233,6 +253,8 @@ impl App {
             status: String::new(),
             status_error: false,
             yank: None,
+            sys_clipboard: Arc::new(NoopFileClipboard),
+            undo_stack: UndoStack::new(),
             dialog: None,
             dialog_error: None,
             dialog_focus: false,
@@ -267,9 +289,9 @@ impl App {
     }
 
     fn load_initial_sync(&mut self) {
-        let cwd = self.active_tab().cwd.clone();
+        let location = self.active_tab().location.clone();
         let show_hidden = self.show_hidden;
-        let result = fs_util::read_dir(&cwd, show_hidden);
+        let result = vfs::list_dir(&location, show_hidden);
         let error = match result {
             Ok(entries) => {
                 let tab = self.active_tab_mut();
@@ -385,8 +407,9 @@ impl App {
         }
         self.active_tab = index;
         self.after_tab_switch();
-        let cwd = self.active_tab().cwd.clone();
-        self.record_history_visit(&cwd);
+        if let Some(cwd) = self.active_tab().local_dir().map(Path::to_path_buf) {
+            self.record_history_visit(&cwd);
+        }
     }
 
     fn after_tab_switch(&mut self) {
@@ -402,7 +425,7 @@ impl App {
         }
         let needs_parent = {
             let tab = self.active_tab();
-            tab.parent_cwd.as_deref() != tab.cwd.parent()
+            tab.parent_location != tab.location.parent()
         };
         if self.three_pane && needs_parent {
             self.request_parent_dir();
@@ -441,6 +464,10 @@ impl App {
     }
 
     pub fn toggle_bookmark(&mut self) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，无法添加书签");
+            return;
+        }
         let cwd = self.active_tab().cwd.clone();
         if self.bookmarks.remove(&cwd) {
             self.save_bookmarks();
@@ -579,36 +606,36 @@ impl App {
         let req_id = self.next_dir_req_id;
         let tab_index = self.active_tab;
         let show_hidden = self.show_hidden;
-        let (tab_id, path) = match self.tabs.get_mut(tab_index) {
+        let (tab_id, location) = match self.tabs.get_mut(tab_index) {
             Some(tab) => {
                 tab.pending_select_path = target;
                 tab.loading = true;
                 tab.loaded_show_hidden = Some(show_hidden);
                 tab.dir_req_id = req_id;
-                (tab.id, tab.cwd.clone())
+                (tab.id, tab.location.clone())
             }
             None => return,
         };
         self.dir_worker.submit(DirRequest {
             req_id,
             tab_id,
-            path: path.clone(),
+            location: location.clone(),
             show_hidden: self.show_hidden,
             target: DirTarget::Current,
             ctx: self.ctx.clone(),
         });
         self.request_parent_dir();
-        self.invalidate_preview(&path);
+        self.invalidate_preview(&location.fallback_local_dir());
     }
 
     fn request_parent_dir(&mut self) {
         if !self.three_pane {
             return;
         }
-        let cwd = self.active_tab().cwd.clone();
-        let Some(parent) = cwd.parent().map(Path::to_path_buf) else {
+        let location = self.active_tab().location.clone();
+        let Some(parent) = location.parent() else {
             let tab = self.active_tab_mut();
-            tab.parent_cwd = None;
+            tab.parent_location = None;
             tab.parent_entries.clear();
             tab.parent_loading = false;
             tab.parent_req_id = tab.parent_req_id.wrapping_add(1);
@@ -618,16 +645,16 @@ impl App {
         let req_id = self.next_dir_req_id;
         let tab = self.active_tab_mut();
         let tab_id = tab.id;
-        if tab.parent_cwd.as_deref() != Some(parent.as_path()) {
+        if tab.parent_location.as_ref() != Some(&parent) {
             tab.parent_entries.clear();
-            tab.parent_cwd = Some(parent.clone());
+            tab.parent_location = Some(parent.clone());
         }
         tab.parent_loading = true;
         tab.parent_req_id = req_id;
         self.dir_worker.submit(DirRequest {
             req_id,
             tab_id,
-            path: parent,
+            location: parent,
             show_hidden: self.show_hidden,
             target: DirTarget::Parent,
             ctx: self.ctx.clone(),
@@ -668,7 +695,13 @@ impl App {
     }
 
     fn ensure_watcher(&mut self) {
-        let cwd = self.active_tab().cwd.clone();
+        let Some(cwd) = self.active_tab().local_dir().map(Path::to_path_buf) else {
+            self._watcher = None;
+            self.watch_rx = None;
+            self.watch_dirty_since = None;
+            self.watched_dir = None;
+            return;
+        };
         if self._watcher.is_some() && self.watched_dir.as_deref() == Some(cwd.as_path()) {
             return;
         }
@@ -739,7 +772,7 @@ impl App {
         };
         let outcome = if response.target == DirTarget::Parent {
             if tab.parent_req_id != response.req_id
-                || tab.parent_cwd.as_deref() != Some(response.path.as_path())
+                || tab.parent_location.as_ref() != Some(&response.location)
             {
                 return;
             }
@@ -750,7 +783,7 @@ impl App {
             }
             return;
         } else {
-            if tab.dir_req_id != response.req_id || tab.cwd != response.path {
+            if tab.dir_req_id != response.req_id || tab.location != response.location {
                 return;
             }
             match response.result {
@@ -816,7 +849,13 @@ impl App {
             }
             return;
         };
-        let key = PreviewKey::from_entry(&entry, self.show_hidden);
+        let archive_source = self
+            .active_tab()
+            .location
+            .archive_path()
+            .map(Path::to_path_buf);
+        let key = PreviewKey::from_entry(&entry, self.show_hidden)
+            .with_archive(archive_source.as_deref());
         if self.preview_key.as_ref() != Some(&key) {
             self.preview_key = Some(key.clone());
             self.preview_req_id = self.preview_req_id.wrapping_add(1);
@@ -831,6 +870,7 @@ impl App {
                     req_id: self.preview_req_id,
                     entry,
                     cache_key: key,
+                    archive_source,
                     due: Instant::now() + PREVIEW_DEBOUNCE,
                 });
             }
@@ -845,6 +885,7 @@ impl App {
                         show_hidden: pending.cache_key.show_hidden,
                         entry: pending.entry,
                         key: pending.cache_key,
+                        archive_source: pending.archive_source,
                         ctx: Some(ctx.clone()),
                     });
                 }
@@ -872,8 +913,10 @@ impl App {
         self.active_tab_mut().move_to(index);
     }
 
-    fn prepare_navigation(&mut self, cwd: PathBuf) {
+    fn prepare_navigation(&mut self, location: VfsLocation) {
+        let cwd = location.fallback_local_dir();
         let tab = self.active_tab_mut();
+        tab.location = location;
         tab.cwd = cwd;
         tab.entries.clear();
         tab.visible.clear();
@@ -888,33 +931,82 @@ impl App {
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
-        if entry.is_dir() {
-            let target = entry.path.clone();
-            self.prepare_navigation(entry.path);
-            self.reload_to(None);
-            self.record_history_visit(&target);
-        } else if let Err(err) = fs_util::open_with_default(&entry.path) {
-            self.set_error(format!("无法打开文件: {err}"));
+        match self.active_tab().location.clone() {
+            VfsLocation::Local(_) => {
+                if entry.is_dir() {
+                    let target = entry.path.clone();
+                    self.prepare_navigation(VfsLocation::Local(entry.path));
+                    self.reload_to(None);
+                    self.record_history_visit(&target);
+                } else if archive::is_archive_path(&entry.path) {
+                    self.prepare_navigation(VfsLocation::Archive {
+                        archive: entry.path,
+                        inner: String::new(),
+                    });
+                    self.reload_to(None);
+                } else if let Err(err) = fs_util::open_with_default(&entry.path) {
+                    self.set_error(format!("无法打开文件: {err}"));
+                }
+            }
+            VfsLocation::Archive { archive, .. } => {
+                if entry.is_dir() {
+                    let inner =
+                        entry.path.to_string_lossy().replace('\\', "/");
+                    self.prepare_navigation(VfsLocation::Archive {
+                        archive,
+                        inner,
+                    });
+                    self.reload_to(None);
+                } else {
+                    self.set_status("压缩包内为只读模式，按 e 提取后打开");
+                }
+            }
         }
     }
 
     pub fn go_parent(&mut self) {
-        let Some(parent) = self.active_tab().cwd.parent() else {
+        let current = self.active_tab().location.clone();
+        let Some(parent) = current.parent() else {
             return;
         };
-        let parent = parent.to_path_buf();
-        let came_from = self.active_tab().cwd.clone();
-        self.prepare_navigation(parent.clone());
-        self.reload_to(Some(came_from));
-        self.record_history_visit(&parent);
+        let pending = match &current {
+            VfsLocation::Local(path) => Some(path.clone()),
+            VfsLocation::Archive { archive, inner } => {
+                if inner.is_empty() {
+                    Some(archive.clone())
+                } else {
+                    Some(PathBuf::from(inner))
+                }
+            }
+        };
+        let history_target = parent.local_dir().map(Path::to_path_buf);
+        self.prepare_navigation(parent);
+        self.reload_to(pending);
+        if let Some(target) = history_target {
+            self.record_history_visit(&target);
+        }
     }
 
     pub fn jump_to(&mut self, path: PathBuf) {
         if path.is_dir() {
             let target = path.clone();
-            self.prepare_navigation(path);
+            self.prepare_navigation(VfsLocation::Local(path));
             self.reload_to(None);
             self.record_history_visit(&target);
+        }
+    }
+
+    pub fn jump_to_location(&mut self, location: VfsLocation) {
+        match &location {
+            VfsLocation::Local(path) => {
+                if path.is_dir() {
+                    self.jump_to(path.clone());
+                }
+            }
+            VfsLocation::Archive { .. } => {
+                self.prepare_navigation(location);
+                self.reload_to(None);
+            }
         }
     }
 
@@ -941,46 +1033,202 @@ impl App {
     }
 
     pub fn yank_selected(&mut self, cut: bool) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，按 e 提取到外部目录");
+            return;
+        }
         let paths = self.operation_targets();
         if paths.is_empty() {
             return;
         }
         let count = paths.len();
+        let mut clipboard_note = false;
+        if !cut && self.sys_clipboard.set_files(&paths).is_err() {
+            clipboard_note = true;
+        }
         self.yank = Some(Yank { paths, cut });
         let verb = if cut { "已剪切" } else { "已复制" };
-        if count > 1 {
-            self.set_status(format!("{verb} {count} 项"));
+        let mut message = if count > 1 {
+            format!("{verb} {count} 项")
         } else {
-            self.set_status(verb);
+            verb.to_owned()
+        };
+        if clipboard_note {
+            message.push_str("（系统剪贴板不可用）");
         }
+        self.set_status(message);
     }
 
     pub fn paste(&mut self) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，按 e 提取到外部目录");
+            return;
+        }
         if self.active_file_op.is_some() {
             self.set_status("已有文件任务正在进行中，请等待或取消");
             return;
         }
-        let Some(yank) = self.yank.clone() else {
-            self.set_status("剪贴板为空");
-            return;
-        };
-        if yank.paths.is_empty() {
-            self.set_status("剪贴板为空");
+        let cwd = self.active_tab().cwd.clone();
+        if let Some(yank) = self.yank.clone()
+            && yank.cut
+            && !yank.paths.is_empty()
+        {
+            self.submit_file_op(
+                FileOpKind::Move {
+                    srcs: yank.paths.clone(),
+                    dest_dir: cwd,
+                },
+                yank.paths,
+            );
             return;
         }
-        let cwd = self.active_tab().cwd.clone();
-        let kind = if yank.cut {
-            FileOpKind::Move {
-                srcs: yank.paths.clone(),
-                dest_dir: cwd,
+        let system_paths = self.sys_clipboard.get_files().unwrap_or_default();
+        let existing_system_paths: Vec<PathBuf> = system_paths
+            .iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .cloned()
+            .collect();
+        let yank = self.yank.clone();
+        let differs_from_yank = yank
+            .as_ref()
+            .is_none_or(|yank| yank.paths != existing_system_paths);
+        if !existing_system_paths.is_empty() && differs_from_yank {
+            let srcs = existing_system_paths;
+            self.submit_file_op(
+                FileOpKind::Copy {
+                    srcs: srcs.clone(),
+                    dest_dir: cwd,
+                },
+                srcs,
+            );
+            return;
+        }
+        if let Some(yank) = yank {
+            if yank.paths.is_empty() {
+                self.set_status("剪贴板为空");
+                return;
             }
+            let srcs = yank.paths.clone();
+            self.submit_file_op(
+                FileOpKind::Copy {
+                    srcs: srcs.clone(),
+                    dest_dir: cwd,
+                },
+                srcs,
+            );
+            return;
+        }
+        if !system_paths.is_empty() {
+            self.set_error("剪贴板中的文件已不存在");
         } else {
-            FileOpKind::Copy {
-                srcs: yank.paths.clone(),
-                dest_dir: cwd,
-            }
+            self.set_status("剪贴板为空");
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if self.active_file_op.is_some() {
+            self.set_status("已有文件任务正在进行中，请等待或取消");
+            return;
+        }
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，无法执行撤销");
+            return;
+        }
+        let Some(entry) = self.undo_stack.pop() else {
+            self.set_status("没有可撤销的操作");
+            return;
         };
-        self.submit_file_op(kind, yank.paths);
+        match entry {
+            UndoEntry::Rename { from, to } => {
+                if std::fs::symlink_metadata(&to).is_err() {
+                    self.set_error("无法撤销重命名：目标已不存在");
+                    return;
+                }
+                if std::fs::symlink_metadata(&from).is_ok() {
+                    self.set_error("无法撤销重命名：原路径已被占用");
+                    return;
+                }
+                if !from.parent().is_some_and(Path::is_dir) {
+                    self.set_error("无法撤销重命名：原目录不存在");
+                    return;
+                }
+                match fs_util::rename_path(&to, &from) {
+                    Ok(()) => {
+                        self.set_status("已撤销重命名");
+                        if from.parent() == self.active_tab().local_dir() {
+                            self.reload_to(Some(from));
+                        } else {
+                            self.reload();
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("撤销重命名失败: {err}"));
+                    }
+                }
+            }
+            UndoEntry::Move { pairs } => {
+                if pairs.is_empty() {
+                    self.set_status("没有可撤销的操作");
+                    return;
+                }
+                self.submit_file_op(FileOpKind::UndoMove { pairs }, Vec::new());
+            }
+        }
+    }
+
+    pub fn extract_archive(&mut self) {
+        if self.active_file_op.is_some() {
+            self.set_status("已有文件任务正在进行中，请等待或取消");
+            return;
+        }
+        match self.active_tab().location.clone() {
+            VfsLocation::Local(_) => {
+                let Some(entry) = self.selected_entry().cloned() else {
+                    self.set_status("没有选中项");
+                    return;
+                };
+                if entry.is_dir() || !archive::is_archive_path(&entry.path) {
+                    self.set_status("当前选中项不是压缩包");
+                    return;
+                }
+                let dest_dir = self.active_tab().cwd.clone();
+                self.submit_file_op(
+                    FileOpKind::ExtractArchive {
+                        archive: entry.path,
+                        inner_targets: Vec::new(),
+                        dest_dir,
+                    },
+                    Vec::new(),
+                );
+            }
+            VfsLocation::Archive { archive, .. } => {
+                let targets = self.operation_targets();
+                let inner_targets: Vec<String> = targets
+                    .iter()
+                    .filter_map(|path| {
+                        let normalized =
+                            path.to_string_lossy().replace('\\', "/");
+                        archive::sanitize_archive_path(&normalized)
+                    })
+                    .collect();
+                if inner_targets.is_empty() {
+                    self.set_status("没有可提取的项");
+                    return;
+                }
+                let dest_dir = archive
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.active_tab().cwd.clone());
+                self.submit_file_op(
+                    FileOpKind::ExtractArchive {
+                        archive,
+                        inner_targets,
+                        dest_dir,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
     }
 
     fn submit_file_op(&mut self, kind: FileOpKind, paths: Vec<PathBuf>) {
@@ -1039,6 +1287,7 @@ impl App {
                 cancelled,
                 errors,
                 clear_yank,
+                moved_pairs,
             } => {
                 if let Some(op) = &self.active_file_op
                     && op.task_id != task_id
@@ -1047,6 +1296,10 @@ impl App {
                 }
                 self.active_file_op = None;
                 let operated_paths = std::mem::take(&mut self.active_file_op_paths);
+                if !moved_pairs.is_empty() {
+                    self.undo_stack
+                        .push(UndoEntry::Move { pairs: moved_pairs });
+                }
                 if clear_yank && errors.is_empty() && !cancelled {
                     self.yank = None;
                 }
@@ -1071,7 +1324,7 @@ impl App {
                         )
                     };
                     self.set_error(message);
-                } else if completed == 0 && skipped > 0 {
+                } else if completed == 0 && skipped > 0 && label == "粘贴" {
                     self.set_status("源与目标目录相同，未执行粘贴");
                 } else if skipped > 0 {
                     self.set_status(format!("{label}完成，跳过 {skipped} 项"));
@@ -1084,6 +1337,10 @@ impl App {
     }
 
     pub fn request_delete(&mut self) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，按 e 提取到外部目录");
+            return;
+        }
         let targets = self.operation_targets();
         if targets.is_empty() {
             return;
@@ -1127,10 +1384,27 @@ impl App {
     }
 
     pub fn copy_path(&mut self, name_only: bool) {
-        let paths = self.operation_targets();
-        if paths.is_empty() {
+        let targets = self.operation_targets();
+        if targets.is_empty() {
             return;
         }
+        let paths: Vec<PathBuf> =
+            if let Some(archive) = self.active_tab().location.archive_path()
+                && !name_only
+            {
+                targets
+                    .iter()
+                    .map(|inner| {
+                        PathBuf::from(format!(
+                            "{}/{}",
+                            archive.display(),
+                            inner.to_string_lossy().replace('\\', "/")
+                        ))
+                    })
+                    .collect()
+            } else {
+                targets
+            };
         let text = fs_util::format_copy_paths(&paths, name_only);
         if let Some(ctx) = &self.ctx {
             ctx.copy_text(text);
@@ -1152,9 +1426,14 @@ impl App {
     }
 
     pub fn reveal_in_system(&mut self, path: Option<PathBuf>) {
-        let path = path
-            .or_else(|| self.selected_entry().map(|entry| entry.path.clone()))
-            .unwrap_or_else(|| self.active_tab().cwd.clone());
+        let path = if let Some(archive) =
+            self.active_tab().location.archive_path()
+        {
+            archive.to_path_buf()
+        } else {
+            path.or_else(|| self.selected_entry().map(|entry| entry.path.clone()))
+                .unwrap_or_else(|| self.active_tab().cwd.clone())
+        };
         match fs_util::reveal_in_system(&path) {
             Ok(()) => self.set_status("已在系统文件管理器中显示"),
             Err(err) => self.set_error(format!("无法在系统文件管理器中显示: {err}")),
@@ -1166,6 +1445,10 @@ impl App {
     }
 
     pub fn start_rename(&mut self) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，按 e 提取到外部目录");
+            return;
+        }
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
@@ -1179,6 +1462,10 @@ impl App {
     }
 
     pub fn start_new(&mut self, dir: bool) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，按 e 提取到外部目录");
+            return;
+        }
         self.dialog = Some(if dir {
             Dialog::NewDir {
                 value: String::new(),
@@ -1194,6 +1481,7 @@ impl App {
     }
 
     pub fn commit_dialog(&mut self) {
+        let mut rename_undo = None;
         let result: Result<Option<PathBuf>, String> = match self.dialog.as_ref() {
             None => return,
             Some(Dialog::Rename { target, value }) => {
@@ -1204,9 +1492,18 @@ impl App {
                         .parent()
                         .unwrap_or(Path::new("."))
                         .join(value.as_str());
-                    fs_util::rename_path(target, &dest)
-                        .map(|()| Some(dest))
-                        .map_err(|err| format!("重命名失败: {err}"))
+                    match fs_util::rename_path(target, &dest) {
+                        Ok(()) => {
+                            if dest != *target {
+                                rename_undo = Some(UndoEntry::Rename {
+                                    from: target.clone(),
+                                    to: dest.clone(),
+                                });
+                            }
+                            Ok(Some(dest))
+                        }
+                        Err(err) => Err(format!("重命名失败: {err}")),
+                    }
                 }
             }
             Some(Dialog::NewDir { value }) => {
@@ -1232,6 +1529,9 @@ impl App {
         };
         match result {
             Ok(new_path) => {
+                if let Some(entry) = rename_undo {
+                    self.undo_stack.push(entry);
+                }
                 self.dialog = None;
                 self.dialog_error = None;
                 self.dialog_focus = false;
@@ -1281,6 +1581,7 @@ impl App {
             Action::EnterSelected => self.enter_selected(),
             Action::GoParent => self.go_parent(),
             Action::JumpTo(path) => self.jump_to(path),
+            Action::JumpToLocation(location) => self.jump_to_location(location),
             Action::Reload => self.reload(),
             Action::ToggleHidden => self.toggle_hidden(),
             Action::ToggleThreePane => self.toggle_three_pane(),
@@ -1292,6 +1593,8 @@ impl App {
             Action::ClearMarks => self.active_tab_mut().clear_marks(),
             Action::Yank { cut } => self.yank_selected(cut),
             Action::Paste => self.paste(),
+            Action::Undo => self.undo(),
+            Action::ExtractArchive => self.extract_archive(),
             Action::CancelFileOp => self.cancel_file_op(),
             Action::RequestDelete => self.request_delete(),
             Action::ConfirmDelete => self.confirm_delete(),
@@ -1469,8 +1772,14 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::test_helpers::{
+        write_tar_gz, write_zip,
+    };
     use crate::preview::PreviewData;
+    use crate::sys_clipboard::FileClipboard;
+    use crate::undo::UndoEntry;
     use std::fs;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1816,11 +2125,11 @@ mod tests {
         assert!(app.status.starts_with("粘贴失败:"));
         let tab_id = app.active_tab().id;
         let req_id = app.active_tab().dir_req_id;
-        let path = app.active_tab().cwd.clone();
+        let location = app.active_tab().location.clone();
         app.handle_dir_response(DirResponse {
             req_id,
             tab_id,
-            path,
+            location,
             target: DirTarget::Current,
             result: Ok(Vec::new()),
         });
@@ -2027,7 +2336,7 @@ mod tests {
                 .all(|response| response.target == DirTarget::Current),
             "two-pane mode must not submit Parent requests"
         );
-        assert!(app.active_tab().parent_cwd.is_none());
+        assert!(app.active_tab().parent_location.is_none());
         assert!(app.active_tab().parent_entries.is_empty());
     }
 
@@ -2042,8 +2351,8 @@ mod tests {
         app.dispatch(Action::ToggleThreePane);
         assert!(app.three_pane);
         assert_eq!(
-            app.active_tab().parent_cwd.as_deref(),
-            Some(tmp.path())
+            app.active_tab().parent_location,
+            Some(VfsLocation::Local(tmp.path().to_path_buf()))
         );
         // Wait for the parent request submitted on toggle.
         let responses =
@@ -2052,13 +2361,16 @@ mod tests {
             .iter()
             .find(|response| response.target == DirTarget::Parent)
             .expect("parent request should be submitted");
-        assert_eq!(parent.path, tmp.path());
+        assert_eq!(parent.location, VfsLocation::Local(tmp.path().to_path_buf()));
         for response in responses {
             app.handle_dir_response(response);
         }
         let tab = app.active_tab();
         assert!(!tab.parent_loading);
-        assert_eq!(tab.parent_cwd.as_deref(), Some(tmp.path()));
+        assert_eq!(
+            tab.parent_location,
+            Some(VfsLocation::Local(tmp.path().to_path_buf()))
+        );
         assert!(
             tab.parent_entries.iter().any(|entry| entry.path == sibling),
             "parent entries should include sibling directories"
@@ -2075,7 +2387,12 @@ mod tests {
         let tab_id = app.active_tab().id;
         let current_id = app.active_tab().parent_req_id;
         let stale_id = current_id - 1;
-        let parent_path = app.active_tab().parent_cwd.clone().unwrap();
+        let parent_path = app
+            .active_tab()
+            .parent_location
+            .clone()
+            .unwrap()
+            .fallback_local_dir();
         let junk = Entry {
             name: "stale".to_owned(),
             path: parent_path.join("stale"),
@@ -2087,7 +2404,7 @@ mod tests {
         app.handle_dir_response(DirResponse {
             req_id: stale_id,
             tab_id,
-            path: parent_path.clone(),
+            location: VfsLocation::Local(parent_path.clone()),
             target: DirTarget::Parent,
             result: Ok(vec![junk]),
         });
@@ -2098,7 +2415,7 @@ mod tests {
         app.handle_dir_response(DirResponse {
             req_id: current_id,
             tab_id,
-            path: parent_path,
+            location: VfsLocation::Local(parent_path),
             target: DirTarget::Parent,
             result: Ok(vec![Entry {
                 name: "fresh".to_owned(),
@@ -2360,7 +2677,7 @@ mod tests {
         app.handle_dir_response(DirResponse {
             req_id,
             tab_id: tab_b_id,
-            path: dir_b,
+            location: VfsLocation::Local(dir_b),
             target: DirTarget::Current,
             result: Ok(vec![Entry {
                 name: "hello.txt".to_owned(),
@@ -2391,5 +2708,524 @@ mod tests {
         app.dispatch(Action::SwitchTab(0));
         assert!(app.tabs[0].loading);
         assert_eq!(app.tabs[0].loaded_show_hidden, Some(true));
+    }
+
+    struct MockFileClipboard {
+        files: Mutex<Vec<PathBuf>>,
+    }
+
+    impl MockFileClipboard {
+        fn new(files: Vec<PathBuf>) -> Self {
+            Self {
+                files: Mutex::new(files),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<PathBuf> {
+            self.files.lock().unwrap().clone()
+        }
+    }
+
+    impl FileClipboard for MockFileClipboard {
+        fn get_files(&self) -> Result<Vec<PathBuf>, String> {
+            Ok(self.snapshot())
+        }
+
+        fn set_files(&self, paths: &[PathBuf]) -> Result<(), String> {
+            *self.files.lock().unwrap() = paths.to_vec();
+            Ok(())
+        }
+    }
+
+    struct FailingFileClipboard;
+
+    impl FileClipboard for FailingFileClipboard {
+        fn get_files(&self) -> Result<Vec<PathBuf>, String> {
+            Ok(Vec::new())
+        }
+
+        fn set_files(&self, _paths: &[PathBuf]) -> Result<(), String> {
+            Err("clipboard unavailable".to_owned())
+        }
+    }
+
+    fn wait_for_dir_load(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok(response) = app.dir_worker.try_recv() {
+                app.handle_dir_response(response);
+            }
+            if !app.active_tab().loading {
+                break;
+            }
+            assert!(Instant::now() < deadline, "directory load timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn select_entry_named(app: &mut App, name: &str) {
+        let index = {
+            let tab = app.active_tab();
+            tab.visible
+                .iter()
+                .position(|&i| tab.entries[i].name == name)
+                .unwrap_or_else(|| panic!("entry not found: {name}"))
+        };
+        app.move_to(index);
+    }
+
+    fn wait_for_preview(app: &mut App, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.tick_preview(ctx);
+            while let Ok(response) = app.preview_worker.try_recv() {
+                app.handle_preview_response(ctx, response);
+            }
+            if app.preview.is_some() && app.pending_preview.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn yank_copy_writes_system_clipboard_and_cut_does_not() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let clipboard = Arc::new(MockFileClipboard::new(Vec::new()));
+        let mut app =
+            App::with_clipboard(tmp.path().to_path_buf(), clipboard.clone());
+        app.yank_selected(false);
+        assert_eq!(clipboard.snapshot(), vec![a.clone()]);
+        assert_eq!(app.yank.as_ref().map(|yank| yank.cut), Some(false));
+
+        let cut_clipboard = Arc::new(MockFileClipboard::new(Vec::new()));
+        let mut cut_app =
+            App::with_clipboard(tmp.path().to_path_buf(), cut_clipboard.clone());
+        cut_app.yank_selected(true);
+        assert!(cut_clipboard.snapshot().is_empty());
+        assert_eq!(cut_app.yank.as_ref().map(|yank| yank.cut), Some(true));
+    }
+
+    #[test]
+    fn yank_copy_keeps_in_app_yank_when_system_clipboard_fails() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_clipboard(
+            tmp.path().to_path_buf(),
+            Arc::new(FailingFileClipboard),
+        );
+        app.yank_selected(false);
+        assert_eq!(
+            app.yank.as_ref().map(|yank| yank.paths.clone()),
+            Some(vec![a])
+        );
+        assert!(!app.status_error);
+        assert!(app.status.contains("已复制"));
+        assert!(app.status.contains("系统剪贴板不可用"));
+    }
+
+    #[test]
+    fn paste_uses_external_clipboard_when_yank_is_none_or_differs() {
+        let tmp = TempDir::new();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let ext = src_dir.join("ext.txt");
+        fs::write(&ext, b"E").unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let clipboard = Arc::new(MockFileClipboard::new(vec![ext]));
+        let mut app = App::with_clipboard(dest.clone(), clipboard);
+        app.paste();
+        assert!(app.active_file_op.is_some());
+        wait_for_file_op(&mut app);
+        assert_eq!(fs::read_to_string(dest.join("ext.txt")).unwrap(), "E");
+
+        let in_app = src_dir.join("in_app.txt");
+        fs::write(&in_app, b"I").unwrap();
+        let ext2 = src_dir.join("ext2.txt");
+        fs::write(&ext2, b"E2").unwrap();
+        let dest2 = tmp.path().join("dest2");
+        fs::create_dir_all(&dest2).unwrap();
+        let clipboard2 = Arc::new(MockFileClipboard::new(vec![ext2]));
+        let mut app2 = App::with_clipboard(dest2.clone(), clipboard2);
+        app2.yank = Some(Yank {
+            paths: vec![in_app],
+            cut: false,
+        });
+        app2.paste();
+        wait_for_file_op(&mut app2);
+        assert_eq!(fs::read_to_string(dest2.join("ext2.txt")).unwrap(), "E2");
+        assert!(!dest2.join("in_app.txt").exists());
+    }
+
+    #[test]
+    fn paste_reports_missing_or_empty_external_clipboard() {
+        let tmp = TempDir::new();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let missing = tmp.path().join("gone.txt");
+        let mut app = App::with_clipboard(
+            dest.clone(),
+            Arc::new(MockFileClipboard::new(vec![missing])),
+        );
+        app.paste();
+        assert!(app.status_error);
+        assert!(app.status.contains("剪贴板中的文件已不存在"));
+        assert!(app.active_file_op.is_none());
+
+        let mut empty_app = App::with_clipboard(
+            dest,
+            Arc::new(MockFileClipboard::new(Vec::new())),
+        );
+        empty_app.paste();
+        assert!(!empty_app.status_error);
+        assert_eq!(empty_app.status, "剪贴板为空");
+    }
+
+    #[test]
+    fn paste_prefers_in_app_cut_move_over_system_clipboard() {
+        let tmp = TempDir::new();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let a = src_dir.join("a.txt");
+        fs::write(&a, b"A").unwrap();
+        let other_dir = tmp.path().join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        let other = other_dir.join("other.txt");
+        fs::write(&other, b"O").unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let clipboard = Arc::new(MockFileClipboard::new(vec![other]));
+        let mut app = App::with_clipboard(dest.clone(), clipboard);
+        app.yank = Some(Yank {
+            paths: vec![a.clone()],
+            cut: true,
+        });
+        app.paste();
+        wait_for_file_op(&mut app);
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "A");
+        assert!(!dest.join("other.txt").exists());
+        assert!(app.yank.is_none());
+    }
+
+    #[test]
+    fn rename_undo_restores_original_filename() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.dialog = Some(Dialog::Rename {
+            target: a.clone(),
+            value: "b.txt".to_owned(),
+        });
+        app.commit_dialog();
+        assert!(b.exists());
+        assert!(!a.exists());
+        assert_eq!(app.undo_stack.len(), 1);
+        app.undo();
+        assert!(!app.status_error);
+        assert_eq!(app.status, "已撤销重命名");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert!(!b.exists());
+        assert_eq!(app.active_tab().pending_select_path, Some(a));
+    }
+
+    #[test]
+    fn rename_undo_refuses_to_overwrite_conflicting_original_path() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.dialog = Some(Dialog::Rename {
+            target: a.clone(),
+            value: "b.txt".to_owned(),
+        });
+        app.commit_dialog();
+        fs::write(&a, b"new").unwrap();
+        app.undo();
+        assert!(app.status_error);
+        assert!(app.status.contains("原路径已被占用"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "A");
+    }
+
+    #[test]
+    fn batch_move_undo_moves_files_back_asynchronously() {
+        let tmp = TempDir::new();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let a = src_dir.join("a.txt");
+        let b = src_dir.join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let mut app = App::with_cwd(dst_dir.clone());
+        app.yank = Some(Yank {
+            paths: vec![a.clone(), b.clone()],
+            cut: true,
+        });
+        app.paste();
+        wait_for_file_op(&mut app);
+        assert_eq!(fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(dst_dir.join("b.txt")).unwrap(), "B");
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo();
+        assert!(app.active_file_op.is_some());
+        wait_for_file_op(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(app.status, "撤销移动完成");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert!(!dst_dir.join("a.txt").exists());
+        assert!(!dst_dir.join("b.txt").exists());
+    }
+
+    #[test]
+    fn move_undo_refuses_to_overwrite_conflict_and_moves_others_back() {
+        let tmp = TempDir::new();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let a = src_dir.join("a.txt");
+        let b = src_dir.join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let mut app = App::with_cwd(dst_dir.clone());
+        app.yank = Some(Yank {
+            paths: vec![a.clone(), b.clone()],
+            cut: true,
+        });
+        app.paste();
+        wait_for_file_op(&mut app);
+        fs::write(&a, b"conflict").unwrap();
+        app.undo();
+        wait_for_file_op(&mut app);
+        assert!(app.status_error);
+        assert!(app.status.contains("原路径已被占用"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "conflict");
+        assert_eq!(fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert!(!dst_dir.join("b.txt").exists());
+    }
+
+    #[test]
+    fn undo_with_empty_stack_reports_status() {
+        let (_tmp, mut app) = app_with_files(1);
+        app.undo();
+        assert_eq!(app.status, "没有可撤销的操作");
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn archive_navigation_preview_and_exit_restores_cursor() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("dir/note.txt", "hello 你好".as_bytes()),
+                ("dir/gbk.txt", &[0xC4, 0xE3, 0xBA, 0xC3]),
+                ("root.txt", b"root"),
+            ],
+        );
+        fs::write(tmp.path().join("other.txt"), b"o").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "bundle.zip");
+        app.dispatch(Action::EnterSelected);
+        assert_eq!(
+            app.active_tab().location,
+            VfsLocation::Archive {
+                archive: zip_path.clone(),
+                inner: String::new(),
+            }
+        );
+        wait_for_dir_load(&mut app);
+        let names: Vec<&str> =
+            app.active_tab().entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["dir", "root.txt"]);
+
+        select_entry_named(&mut app, "dir");
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        assert_eq!(
+            app.active_tab().location,
+            VfsLocation::Archive {
+                archive: zip_path.clone(),
+                inner: "dir".to_owned(),
+            }
+        );
+        let names: Vec<&str> =
+            app.active_tab().entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["gbk.txt", "note.txt"]);
+
+        let ctx = egui::Context::default();
+        select_entry_named(&mut app, "note.txt");
+        wait_for_preview(&mut app, &ctx);
+        match &app.preview {
+            Some(Preview::Text {
+                content, encoding, ..
+            }) => {
+                assert_eq!(content, "hello 你好");
+                assert_eq!(*encoding, "UTF-8");
+            }
+            _ => panic!("expected utf-8 text preview"),
+        }
+
+        select_entry_named(&mut app, "gbk.txt");
+        wait_for_preview(&mut app, &ctx);
+        match &app.preview {
+            Some(Preview::Text {
+                content, encoding, ..
+            }) => {
+                assert_eq!(content, "你好");
+                assert_eq!(*encoding, "GB18030");
+            }
+            _ => panic!("expected gbk text preview"),
+        }
+
+        app.dispatch(Action::GoParent);
+        wait_for_dir_load(&mut app);
+        assert_eq!(
+            app.active_tab().location,
+            VfsLocation::Archive {
+                archive: zip_path.clone(),
+                inner: String::new(),
+            }
+        );
+        assert_eq!(
+            app.active_tab().selected_entry().unwrap().name,
+            "dir"
+        );
+
+        app.dispatch(Action::GoParent);
+        wait_for_dir_load(&mut app);
+        assert_eq!(
+            app.active_tab().location,
+            VfsLocation::Local(tmp.path().to_path_buf())
+        );
+        assert_eq!(
+            app.active_tab().selected_entry().unwrap().name,
+            "bundle.zip"
+        );
+    }
+
+    #[test]
+    fn extract_archive_from_local_and_inner_selection_never_overwrites() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        write_zip(
+            &zip_path,
+            &[("root.txt", b"from-zip"), ("dir/a.txt", b"a")],
+        );
+        fs::write(tmp.path().join("root.txt"), b"keep").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "bundle.zip");
+        app.dispatch(Action::ExtractArchive);
+        assert!(app.active_file_op.is_some());
+        wait_for_file_op(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("bundle/root.txt")).unwrap(),
+            "from-zip"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("bundle/dir/a.txt")).unwrap(),
+            "a"
+        );
+
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        select_entry_named(&mut app, "root.txt");
+        app.dispatch(Action::ExtractArchive);
+        wait_for_file_op(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("root.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("root (1).txt")).unwrap(),
+            "from-zip"
+        );
+    }
+
+    #[test]
+    fn archive_read_only_guards_reject_mutations_without_touching_disk() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        write_zip(&zip_path, &[("a.txt", b"A")]);
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "bundle.zip");
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        select_entry_named(&mut app, "a.txt");
+        app.undo_stack.push(UndoEntry::Rename {
+            from: tmp.path().join("missing"),
+            to: tmp.path().join("missing2"),
+        });
+
+        app.dispatch(Action::RequestDelete);
+        assert!(app.pending_delete.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::StartRename);
+        assert!(app.dialog.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::StartNew { dir: false });
+        assert!(app.dialog.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::Yank { cut: false });
+        assert!(app.yank.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::Yank { cut: true });
+        assert!(app.yank.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::Paste);
+        assert!(app.active_file_op.is_none());
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::Undo);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.status.contains("只读"));
+
+        app.dispatch(Action::ToggleBookmark);
+        assert!(app.bookmarks.bookmarks.is_empty());
+
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["bundle.zip"]);
+    }
+
+    #[test]
+    fn tar_gz_archive_navigation_lists_entries() {
+        let tmp = TempDir::new();
+        let tgz_path = tmp.path().join("bundle.tar.gz");
+        write_tar_gz(
+            &tgz_path,
+            &[("dir/a.txt", b"a"), ("top.txt", b"t")],
+        );
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "bundle.tar.gz");
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        let names: Vec<&str> =
+            app.active_tab().entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["dir", "top.txt"]);
     }
 }

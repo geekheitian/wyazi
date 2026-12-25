@@ -2,15 +2,19 @@
 
 mod action;
 mod app;
+mod archive;
 mod bookmarks;
 mod config;
 mod fs_util;
 mod history;
 mod keymap;
 mod preview;
+mod sys_clipboard;
 mod tab;
 mod theme;
 mod ui;
+mod undo;
+mod vfs;
 mod worker;
 
 use std::sync::Arc;

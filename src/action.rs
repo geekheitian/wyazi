@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::vfs::VfsLocation;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     MoveSel(isize),
@@ -9,6 +11,7 @@ pub enum Action {
     EnterSelected,
     GoParent,
     JumpTo(PathBuf),
+    JumpToLocation(VfsLocation),
     Reload,
     ToggleHidden,
     ToggleThreePane,
@@ -18,6 +21,8 @@ pub enum Action {
     ClearMarks,
     Yank { cut: bool },
     Paste,
+    Undo,
+    ExtractArchive,
     CancelFileOp,
     RequestDelete,
     ConfirmDelete,
