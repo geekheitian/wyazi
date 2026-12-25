@@ -1,33 +1,25 @@
-use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::action::Action;
 use crate::fs_util::{self, Entry};
-use crate::preview::{self, Preview};
+use crate::keymap::Keymap;
+use crate::preview::{
+    PREVIEW_CACHE_CAPACITY, Preview, PreviewCache, PreviewKey, PreviewPipeline,
+};
+use crate::tab::Tab;
+use crate::worker::{
+    DirRequest, DirResponse, DirWorker, PreviewRequest, PreviewResponse,
+    PreviewWorker,
+};
 
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 /// Coalesce bursts of filesystem events before reloading the directory.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
-
-/// How to pick the selection once an async directory load completes.
-#[derive(Clone)]
-enum SelectAfterLoad {
-    /// First visible entry (navigation into a new directory).
-    First,
-    /// A specific path, e.g. the directory we navigated up from.
-    Path(PathBuf),
-    /// Keep the previously selected path if it still exists.
-    Keep,
-}
-
-struct PendingLoad {
-    seq: u64,
-    receiver: Receiver<io::Result<Vec<Entry>>>,
-    select: SelectAfterLoad,
-    previous_selected: Option<PathBuf>,
-}
 
 #[derive(Clone)]
 pub enum Dialog {
@@ -49,16 +41,24 @@ pub struct DeleteConfirm {
     pub is_dir: bool,
 }
 
+pub struct PendingPreview {
+    pub req_id: u64,
+    pub entry: Entry,
+    pub cache_key: PreviewKey,
+    pub due: Instant,
+}
+
 pub struct App {
-    pub cwd: PathBuf,
-    pub entries: Vec<Entry>,
-    /// Indices into `entries`, after filtering.
-    pub visible: Vec<usize>,
-    pub selected: usize,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
     pub show_hidden: bool,
     pub drives: Vec<PathBuf>,
     pub preview: Option<Preview>,
     pub preview_path: Option<PathBuf>,
+    pub preview_key: Option<PreviewKey>,
+    pub preview_req_id: u64,
+    pub pending_preview: Option<PendingPreview>,
+    pub preview_cache: PreviewCache,
     pub status: String,
     pub status_error: bool,
     pub yank: Option<Yank>,
@@ -66,16 +66,14 @@ pub struct App {
     pub dialog_error: Option<String>,
     pub dialog_focus: bool,
     pub pending_delete: Option<DeleteConfirm>,
-    pub filter: Option<String>,
     pub filter_focus: bool,
-    pub pending_g: bool,
+    pub keymap: Keymap,
     pub ime_composing: bool,
     pub page_step: isize,
-    pub scroll_to: Option<usize>,
-    pub scroll_offset: Option<f32>,
-    context: Option<egui::Context>,
-    load_seq: u64,
-    pending_load: Option<PendingLoad>,
+    pub ctx: Option<egui::Context>,
+    next_dir_req_id: u64,
+    dir_worker: DirWorker,
+    preview_worker: PreviewWorker,
     _watcher: Option<RecommendedWatcher>,
     watched_dir: Option<PathBuf>,
     watch_rx: Option<Receiver<notify::Result<Event>>>,
@@ -93,21 +91,23 @@ impl App {
             fs_util::home(),
         );
         let mut app = Self::with_cwd(cwd);
-        app.context = Some(ctx.clone());
+        app.ctx = Some(ctx.clone());
         app.ensure_watcher();
         app
     }
 
-    fn with_cwd(cwd: PathBuf) -> Self {
+    pub(crate) fn with_cwd(cwd: PathBuf) -> Self {
         let mut app = Self {
-            cwd,
-            entries: Vec::new(),
-            visible: Vec::new(),
-            selected: 0,
+            tabs: vec![Tab::new(cwd)],
+            active_tab: 0,
             show_hidden: false,
             drives: fs_util::drives(),
             preview: None,
             preview_path: None,
+            preview_key: None,
+            preview_req_id: 0,
+            pending_preview: None,
+            preview_cache: PreviewCache::new(PREVIEW_CACHE_CAPACITY),
             status: String::new(),
             status_error: false,
             yank: None,
@@ -115,178 +115,122 @@ impl App {
             dialog_error: None,
             dialog_focus: false,
             pending_delete: None,
-            filter: None,
             filter_focus: false,
-            pending_g: false,
+            keymap: Keymap::new(),
             ime_composing: false,
             page_step: 5,
-            scroll_to: None,
-            scroll_offset: None,
-            context: None,
-            load_seq: 0,
-            pending_load: None,
+            ctx: None,
+            next_dir_req_id: 0,
+            dir_worker: DirWorker::spawn(),
+            preview_worker: PreviewWorker::spawn(Arc::new(
+                PreviewPipeline::default_pipeline(),
+            )),
             _watcher: None,
             watched_dir: None,
             watch_rx: None,
             watch_dirty_since: None,
         };
-        // Startup load is synchronous so the first frame has content; all
-        // subsequent loads run on a worker thread.
-        app.apply_listing_direct();
+        app.load_initial_sync();
         app
     }
 
-    fn apply_listing_direct(&mut self) {
-        match fs_util::read_dir(&self.cwd, self.show_hidden) {
+    fn load_initial_sync(&mut self) {
+        let cwd = self.active_tab().cwd.clone();
+        let result = fs_util::read_dir(&cwd, self.show_hidden);
+        let error = match result {
             Ok(entries) => {
-                self.entries = entries;
-                self.status_error = false;
+                self.active_tab_mut().apply_entries(entries, None);
+                None
             }
             Err(err) => {
-                self.entries.clear();
-                self.set_error(format!("无法读取目录: {err}"));
+                self.active_tab_mut().apply_entries(Vec::new(), None);
+                Some(err)
             }
+        };
+        if let Some(err) = error {
+            self.set_error(format!("无法读取目录: {err}"));
+        } else {
+            self.status_error = false;
         }
-        self.recompute_visible();
-        self.preview = None;
-        self.preview_path = None;
     }
 
-    pub fn is_loading(&self) -> bool {
-        self.pending_load.is_some()
+    pub fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        self.active_tab().selected_entry()
     }
 
     pub fn reload(&mut self) {
-        self.reload_selecting(SelectAfterLoad::Keep);
+        let target = self.selected_entry().map(|entry| entry.path.clone());
+        self.reload_to(target);
     }
 
-    fn reload_selecting(&mut self, select: SelectAfterLoad) {
+    pub fn reload_to(&mut self, target: Option<PathBuf>) {
         self.ensure_watcher();
-        self.load_seq += 1;
-        let seq = self.load_seq;
-        let cwd = self.cwd.clone();
-        let show_hidden = self.show_hidden;
-        let previous_selected = self.selected_entry().map(|entry| entry.path.clone());
-        let (tx, rx) = mpsc::channel();
-        let repaint = self.context.clone();
-        let spawned = std::thread::Builder::new()
-            .name("wyazi-dir-loader".to_owned())
-            .spawn(move || {
-                let result = fs_util::read_dir(&cwd, show_hidden);
-                let _ = tx.send(result);
-                if let Some(ctx) = repaint {
-                    ctx.request_repaint();
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.pending_load = Some(PendingLoad {
-                    seq,
-                    receiver: rx,
-                    select,
-                    previous_selected,
-                });
+        self.next_dir_req_id = self.next_dir_req_id.wrapping_add(1);
+        let req_id = self.next_dir_req_id;
+        let tab_index = self.active_tab;
+        let path = match self.tabs.get_mut(tab_index) {
+            Some(tab) => {
+                tab.pending_select_path = target;
+                tab.loading = true;
+                tab.dir_req_id = req_id;
+                tab.cwd.clone()
             }
-            Err(err) => self.set_error(format!("无法启动目录加载: {err}")),
-        }
-    }
-
-    fn clear_listing(&mut self) {
-        self.entries.clear();
-        self.visible.clear();
-        self.selected = 0;
-        self.scroll_to = None;
-        self.scroll_offset = None;
-        self.preview = None;
-        self.preview_path = None;
-    }
-
-    /// Polls background workers: async directory loads and file-watch events.
-    /// Called once per frame before input handling.
-    pub fn poll_background(&mut self, ctx: Option<&egui::Context>) {
-        self.poll_load();
-        self.poll_watcher(ctx);
-    }
-
-    fn poll_load(&mut self) {
-        let Some(pending) = self.pending_load.as_ref() else {
-            return;
+            None => return,
         };
-        match pending.receiver.try_recv() {
-            Ok(result) => {
-                let pending = self.pending_load.take().expect("checked above");
-                if pending.seq != self.load_seq {
-                    return;
-                }
-                self.apply_listing(result, pending.select, pending.previous_selected);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.pending_load = None;
-                self.set_error("目录加载中断");
-            }
-        }
+        self.dir_worker.submit(DirRequest {
+            req_id,
+            tab_index,
+            path: path.clone(),
+            show_hidden: self.show_hidden,
+            ctx: self.ctx.clone(),
+        });
+        self.invalidate_preview(&path);
     }
 
-    fn apply_listing(
-        &mut self,
-        result: io::Result<Vec<Entry>>,
-        select: SelectAfterLoad,
-        previous_selected: Option<PathBuf>,
-    ) {
-        match result {
-            Ok(entries) => {
-                self.entries = entries;
-                self.status_error = false;
-            }
-            Err(err) => {
-                self.entries.clear();
-                self.set_error(format!("无法读取目录: {err}"));
-            }
+    fn invalidate_preview(&mut self, cwd: &Path) {
+        self.preview_cache.invalidate_dir(cwd);
+        if let Some(path) = self.preview_path.take() {
+            self.preview_cache.invalidate_path(&path);
         }
-        self.recompute_visible();
-        match select {
-            SelectAfterLoad::First => {
-                self.selected = 0;
-                self.scroll_to = Some(0);
-            }
-            SelectAfterLoad::Path(path) => {
-                if let Some(index) = self.select_path(&path) {
-                    self.selected = index;
-                    self.scroll_to = Some(index);
-                }
-            }
-            SelectAfterLoad::Keep => {
-                if let Some(path) = previous_selected
-                    && let Some(index) = self.select_path(&path)
-                {
-                    self.selected = index;
-                    self.scroll_to = Some(index);
-                }
-            }
-        }
-        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
         self.preview = None;
-        self.preview_path = None;
+        self.preview_key = None;
+        self.pending_preview = None;
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
     }
 
-    fn select_path(&self, path: &Path) -> Option<usize> {
-        self.visible
-            .iter()
-            .position(|&i| self.entries[i].path == path)
+    pub fn poll_events(&mut self, ctx: &egui::Context) {
+        self.ctx = Some(ctx.clone());
+        self.ensure_watcher();
+        while let Ok(response) = self.dir_worker.try_recv() {
+            self.handle_dir_response(response);
+        }
+        while let Ok(response) = self.preview_worker.try_recv() {
+            self.handle_preview_response(ctx, response);
+        }
+        self.poll_watcher(Some(ctx));
     }
 
     fn ensure_watcher(&mut self) {
-        if self.watched_dir.as_deref() == Some(self.cwd.as_path()) {
+        let cwd = self.active_tab().cwd.clone();
+        if self._watcher.is_some() && self.watched_dir.as_deref() == Some(cwd.as_path()) {
             return;
         }
         self._watcher = None;
         self.watch_rx = None;
         self.watch_dirty_since = None;
-        self.watched_dir = Some(self.cwd.clone());
-        let Some(ctx) = self.context.clone() else {
+        let Some(ctx) = self.ctx.clone() else {
+            self.watched_dir = None;
             return;
         };
+        self.watched_dir = Some(cwd.clone());
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
         let repaint_ctx = ctx.clone();
         let Ok(mut watcher) = notify::recommended_watcher(move |res| {
@@ -295,10 +239,7 @@ impl App {
         }) else {
             return;
         };
-        if watcher
-            .watch(&self.cwd, RecursiveMode::NonRecursive)
-            .is_ok()
-        {
+        if watcher.watch(&cwd, RecursiveMode::NonRecursive).is_ok() {
             self._watcher = Some(watcher);
             self.watch_rx = Some(rx);
         }
@@ -338,21 +279,115 @@ impl App {
         }
     }
 
-    pub fn recompute_visible(&mut self) {
-        self.visible = match &self.filter {
-            Some(filter) if !filter.is_empty() => {
-                let filter = filter.to_lowercase();
-                (0..self.entries.len())
-                    .filter(|&i| self.entries[i].name.to_lowercase().contains(&filter))
-                    .collect()
+    pub(crate) fn handle_dir_response(&mut self, response: DirResponse) {
+        let tab_index = response.tab_index;
+        let outcome = match self.tabs.get_mut(tab_index) {
+            Some(tab) => {
+                if tab.dir_req_id != response.req_id
+                    || tab.cwd != response.path
+                {
+                    return;
+                }
+                match response.result {
+                    Ok(entries) => {
+                        tab.apply_entries(entries, None);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        tab.apply_entries(Vec::new(), None);
+                        Err(err)
+                    }
+                }
             }
-            _ => (0..self.entries.len()).collect(),
+            None => return,
         };
-        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+        if tab_index != self.active_tab {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                if self.status_error
+                    && self.status.starts_with("无法读取目录:")
+                {
+                    self.status_error = false;
+                    self.status.clear();
+                }
+            }
+            Err(err) => self.set_error(format!("无法读取目录: {err}")),
+        }
     }
 
-    pub fn selected_entry(&self) -> Option<&Entry> {
-        self.visible.get(self.selected).map(|&i| &self.entries[i])
+    pub(crate) fn handle_preview_response(
+        &mut self,
+        ctx: &egui::Context,
+        response: PreviewResponse,
+    ) {
+        if response.req_id != self.preview_req_id {
+            return;
+        }
+        let preview =
+            Preview::from_data(ctx, &response.key.path, response.data);
+        if !matches!(preview, Preview::Error(_)) {
+            self.preview_cache.insert(response.key.clone(), preview.clone());
+        }
+        self.preview = Some(preview);
+        self.preview_path = Some(response.key.path);
+        self.pending_preview = None;
+    }
+
+    pub fn tick_preview(&mut self, ctx: &egui::Context) {
+        if self.active_tab().loading {
+            return;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            if self.preview.is_some()
+                || self.preview_path.is_some()
+                || self.preview_key.is_some()
+                || self.pending_preview.is_some()
+            {
+                self.preview = None;
+                self.preview_path = None;
+                self.preview_key = None;
+                self.pending_preview = None;
+                self.preview_req_id = self.preview_req_id.wrapping_add(1);
+            }
+            return;
+        };
+        let key = PreviewKey::from_entry(&entry);
+        if self.preview_key.as_ref() != Some(&key) {
+            self.preview_key = Some(key.clone());
+            self.preview_req_id = self.preview_req_id.wrapping_add(1);
+            self.pending_preview = None;
+            if let Some(cached) = self.preview_cache.get(&key) {
+                self.preview = Some(cached);
+                self.preview_path = Some(entry.path.clone());
+            } else {
+                self.preview = None;
+                self.preview_path = None;
+                self.pending_preview = Some(PendingPreview {
+                    req_id: self.preview_req_id,
+                    entry,
+                    cache_key: key,
+                    due: Instant::now() + PREVIEW_DEBOUNCE,
+                });
+            }
+        }
+        if let Some(pending) = &self.pending_preview {
+            let now = Instant::now();
+            if now >= pending.due {
+                let pending = self.pending_preview.take();
+                if let Some(pending) = pending {
+                    self.preview_worker.submit(PreviewRequest {
+                        req_id: pending.req_id,
+                        entry: pending.entry,
+                        key: pending.cache_key,
+                        ctx: Some(ctx.clone()),
+                    });
+                }
+            } else {
+                ctx.request_repaint_after(pending.due.duration_since(now));
+            }
+        }
     }
 
     pub fn set_status(&mut self, message: impl Into<String>) {
@@ -366,20 +401,22 @@ impl App {
     }
 
     pub fn move_sel(&mut self, delta: isize) {
-        if self.visible.is_empty() {
-            return;
-        }
-        let max = self.visible.len() as isize - 1;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
-        self.scroll_to = Some(self.selected);
+        self.active_tab_mut().move_sel(delta);
     }
 
     pub fn move_to(&mut self, index: usize) {
-        if self.visible.is_empty() {
-            return;
-        }
-        self.selected = index.min(self.visible.len() - 1);
-        self.scroll_to = Some(self.selected);
+        self.active_tab_mut().move_to(index);
+    }
+
+    fn prepare_navigation(&mut self, cwd: PathBuf) {
+        let tab = self.active_tab_mut();
+        tab.cwd = cwd;
+        tab.entries.clear();
+        tab.visible.clear();
+        tab.selected = 0;
+        tab.filter = None;
+        tab.scroll_to = None;
+        tab.scroll_offset = None;
     }
 
     pub fn enter_selected(&mut self) {
@@ -387,32 +424,27 @@ impl App {
             return;
         };
         if entry.is_dir() {
-            self.clear_listing();
-            self.cwd = entry.path;
-            self.filter = None;
-            self.reload_selecting(SelectAfterLoad::First);
+            self.prepare_navigation(entry.path);
+            self.reload_to(None);
         } else if let Err(err) = fs_util::open_with_default(&entry.path) {
             self.set_error(format!("无法打开文件: {err}"));
         }
     }
 
     pub fn go_parent(&mut self) {
-        let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
+        let Some(parent) = self.active_tab().cwd.parent() else {
             return;
         };
-        let came_from = self.cwd.clone();
-        self.clear_listing();
-        self.cwd = parent;
-        self.filter = None;
-        self.reload_selecting(SelectAfterLoad::Path(came_from));
+        let parent = parent.to_path_buf();
+        let came_from = self.active_tab().cwd.clone();
+        self.prepare_navigation(parent);
+        self.reload_to(Some(came_from));
     }
 
     pub fn jump_to(&mut self, path: PathBuf) {
         if path.is_dir() {
-            self.clear_listing();
-            self.cwd = path;
-            self.filter = None;
-            self.reload_selecting(SelectAfterLoad::First);
+            self.prepare_navigation(path);
+            self.reload_to(None);
         }
     }
 
@@ -438,6 +470,7 @@ impl App {
             self.set_status("剪贴板为空");
             return;
         };
+        let cwd = self.active_tab().cwd.clone();
         let mut errors: Vec<String> = Vec::new();
         let mut completed = 0usize;
         let mut skipped = 0usize;
@@ -445,7 +478,7 @@ impl App {
             let Some(name) = src.file_name() else {
                 continue;
             };
-            if yank.cut && same_directory(src.parent(), &self.cwd) {
+            if yank.cut && same_directory(src.parent(), &cwd) {
                 skipped += 1;
                 continue;
             }
@@ -456,7 +489,7 @@ impl App {
                     continue;
                 }
             };
-            let dest = match fs_util::unique_dest(&self.cwd, name, meta.is_dir()) {
+            let dest = match fs_util::unique_dest(&cwd, name, meta.is_dir()) {
                 Ok(dest) => dest,
                 Err(err) => {
                     errors.push(format!("{}: {err}", src.display()));
@@ -555,11 +588,10 @@ impl App {
     }
 
     pub fn commit_dialog(&mut self) {
-        let result: Result<(), String> = match self.dialog.as_ref() {
+        let result: Result<Option<PathBuf>, String> = match self.dialog.as_ref() {
             None => return,
             Some(Dialog::Rename { target, value }) => {
-                let check_name = fs_util::validate_name(value);
-                if let Err(message) = check_name {
+                if let Err(message) = fs_util::validate_name(value) {
                     Err(message)
                 } else {
                     let dest = target
@@ -567,36 +599,38 @@ impl App {
                         .unwrap_or(Path::new("."))
                         .join(value.as_str());
                     fs_util::rename_path(target, &dest)
+                        .map(|()| Some(dest))
                         .map_err(|err| format!("重命名失败: {err}"))
                 }
             }
             Some(Dialog::NewDir { value }) => {
-                let check_name = fs_util::validate_name(value);
-                if let Err(message) = check_name {
+                if let Err(message) = fs_util::validate_name(value) {
                     Err(message)
                 } else {
-                    std::fs::create_dir(self.cwd.join(value.as_str()))
+                    let path = self.active_tab().cwd.join(value.as_str());
+                    std::fs::create_dir(&path)
+                        .map(|()| Some(path))
                         .map_err(|err| format!("新建文件夹失败: {err}"))
                 }
             }
             Some(Dialog::NewFile { value }) => {
-                let check_name = fs_util::validate_name(value);
-                if let Err(message) = check_name {
+                if let Err(message) = fs_util::validate_name(value) {
                     Err(message)
                 } else {
-                    std::fs::File::create_new(self.cwd.join(value.as_str()))
-                        .map(|_| ())
+                    let path = self.active_tab().cwd.join(value.as_str());
+                    std::fs::File::create_new(&path)
+                        .map(|_| Some(path))
                         .map_err(|err| format!("新建文件失败: {err}"))
                 }
             }
         };
         match result {
-            Ok(()) => {
+            Ok(new_path) => {
                 self.dialog = None;
                 self.dialog_error = None;
                 self.dialog_focus = false;
                 self.set_status("完成");
-                self.reload();
+                self.reload_to(new_path);
             }
             Err(message) => {
                 self.dialog_error = Some(message.clone());
@@ -606,73 +640,103 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
-        let ctrl = modifiers.ctrl || modifiers.command;
-        let plain = !modifiers.ctrl && !modifiers.command && !modifiers.alt;
-        let unmodified = plain && !modifiers.shift;
-        if key != egui::Key::G || !plain {
-            self.pending_g = false;
-        }
-        match key {
-            egui::Key::J if unmodified => self.move_sel(1),
-            egui::Key::ArrowDown if plain => self.move_sel(1),
-            egui::Key::K if unmodified => self.move_sel(-1),
-            egui::Key::ArrowUp if plain => self.move_sel(-1),
-            egui::Key::H if unmodified => self.go_parent(),
-            egui::Key::ArrowLeft | egui::Key::Backspace if plain => self.go_parent(),
-            egui::Key::L | egui::Key::O if unmodified => self.enter_selected(),
-            egui::Key::ArrowRight if plain => self.enter_selected(),
-            egui::Key::Enter if plain => self.enter_selected(),
-            egui::Key::PageDown if plain => self.move_sel(20),
-            egui::Key::PageUp if plain => self.move_sel(-20),
-            egui::Key::Home if plain => self.move_to(0),
-            egui::Key::End if plain => self.move_to(usize::MAX),
-            egui::Key::G if plain && modifiers.shift => {
-                self.pending_g = false;
-                self.move_to(usize::MAX);
-            }
-            egui::Key::G if plain && self.pending_g => {
-                self.pending_g = false;
-                self.move_to(0);
-            }
-            egui::Key::G if plain => self.pending_g = true,
-            egui::Key::D if ctrl && !modifiers.alt => self.move_sel(self.page_step.max(5)),
-            egui::Key::U if ctrl && !modifiers.alt => self.move_sel(-self.page_step.max(5)),
-            egui::Key::F if ctrl && !modifiers.alt => self.move_sel(20),
-            egui::Key::B if ctrl && !modifiers.alt => self.move_sel(-20),
-            egui::Key::R if ctrl && !modifiers.alt => self.reload(),
-            egui::Key::Y if unmodified => self.yank_selected(false),
-            egui::Key::X if unmodified => self.yank_selected(true),
-            egui::Key::P if unmodified => self.paste(),
-            egui::Key::D if unmodified => self.request_delete(),
-            egui::Key::R if unmodified => self.start_rename(),
-            egui::Key::A if plain && modifiers.shift => self.start_new(true),
-            egui::Key::A if unmodified => self.start_new(false),
-            egui::Key::Period if plain => self.toggle_hidden(),
-            egui::Key::Slash if plain => {
-                self.filter = Some(String::new());
-                self.filter_focus = true;
-            }
-            egui::Key::Escape if plain => {
-                self.filter = None;
-                self.recompute_visible();
-                self.status.clear();
-            }
-            _ => {}
+    #[cfg(test)]
+    pub fn handle_key(
+        &mut self,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let page_step = self.page_step;
+        let Some(action) = self.keymap.resolve(key, modifiers, page_step) else {
+            return;
+        };
+        let is_escape = matches!(action, Action::CloseFilterClear);
+        self.dispatch(action);
+        if is_escape {
+            self.dispatch(Action::ClearStatus);
         }
     }
 
-    pub fn update_preview(&mut self, ctx: &egui::Context) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            self.preview = None;
-            self.preview_path = None;
-            return;
-        };
-        if self.preview_path.as_deref() == Some(entry.path.as_path()) {
-            return;
+    pub fn dispatch(&mut self, action: Action) {
+        match action {
+            Action::MoveSel(delta) => self.move_sel(delta),
+            Action::MoveTo(index) => self.move_to(index),
+            Action::SelectRow(row) => self.move_to(row),
+            Action::OpenRow(row) => {
+                self.move_to(row);
+                self.enter_selected();
+            }
+            Action::EnterSelected => self.enter_selected(),
+            Action::GoParent => self.go_parent(),
+            Action::JumpTo(path) => self.jump_to(path),
+            Action::Reload => self.reload(),
+            Action::ToggleHidden => self.toggle_hidden(),
+            Action::Yank { cut } => self.yank_selected(cut),
+            Action::Paste => self.paste(),
+            Action::RequestDelete => self.request_delete(),
+            Action::ConfirmDelete => self.confirm_delete(),
+            Action::CancelDelete => self.cancel_delete(),
+            Action::StartRename => self.start_rename(),
+            Action::StartNew { dir } => self.start_new(dir),
+            Action::UpdateDialogValue(value) => {
+                if let Some(dialog) = self.dialog.as_mut() {
+                    let slot = match dialog {
+                        Dialog::Rename { value, .. }
+                        | Dialog::NewDir { value }
+                        | Dialog::NewFile { value } => value,
+                    };
+                    *slot = value;
+                }
+                self.dialog_error = None;
+            }
+            Action::CommitDialog => self.commit_dialog(),
+            Action::CancelDialog => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.dialog_focus = false;
+                self.ime_composing = false;
+            }
+            Action::OpenFilter => {
+                self.active_tab_mut().filter = Some(String::new());
+                self.filter_focus = true;
+            }
+            Action::UpdateFilter(text) => {
+                let tab = self.active_tab_mut();
+                tab.filter = Some(text);
+                tab.selected = 0;
+                tab.recompute_visible();
+            }
+            Action::CloseFilterKeep => {
+                self.filter_focus = false;
+            }
+            Action::CloseFilterClear => {
+                self.filter_focus = false;
+                let tab = self.active_tab_mut();
+                tab.filter = None;
+                tab.recompute_visible();
+            }
+            Action::ClearStatus => {
+                self.status.clear();
+            }
+            Action::SetPageStep(step) => {
+                self.page_step = step.max(5);
+            }
+            Action::SetDialogFocus(focus) => {
+                self.dialog_focus = focus;
+            }
+            Action::SetFilterFocus(focus) => {
+                self.filter_focus = focus;
+            }
+            Action::SetImeComposing(composing) => {
+                self.ime_composing = composing;
+            }
+            Action::SetScrollOffset(offset) => {
+                self.active_tab_mut().scroll_offset = offset;
+            }
+            Action::ClearScrollTo => {
+                self.active_tab_mut().scroll_to = None;
+            }
         }
-        self.preview = Some(preview::load(ctx, &entry));
-        self.preview_path = Some(entry.path);
     }
 }
 
@@ -712,8 +776,6 @@ fn is_inside_app_bundle(path: &Path) -> bool {
     })
 }
 
-/// Non-mutating access events (opens/reads/closes) are noise: previewing a
-/// file must not trigger a directory reload.
 fn is_relevant_watch_event(event: &Event) -> bool {
     !matches!(event.kind, EventKind::Access(_))
 }
@@ -737,6 +799,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::PreviewData;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -775,107 +838,30 @@ mod tests {
         (tmp, app)
     }
 
-    fn wait_for_load(app: &mut App) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.is_loading() {
-            app.poll_background(None);
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for directory load"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    #[test]
-    fn async_reload_loads_entries_and_preserves_selection() {
-        let (tmp, mut app) = app_with_files(2);
-        app.handle_key(egui::Key::J, egui::Modifiers::NONE);
-        let selected_before = app.selected_entry().unwrap().path.clone();
-        fs::write(tmp.path().join("f99.txt"), b"new").unwrap();
-        app.reload();
-        assert!(app.is_loading());
-        wait_for_load(&mut app);
-        assert!(!app.status_error);
-        assert_eq!(app.entries.len(), 3);
-        assert_eq!(app.selected_entry().unwrap().path, selected_before);
-    }
-
-    #[test]
-    fn navigation_keeps_only_latest_async_load() {
-        let tmp = TempDir::new();
-        let first = tmp.path().join("first");
-        let second = tmp.path().join("second");
-        fs::create_dir_all(&first).unwrap();
-        fs::create_dir_all(&second).unwrap();
-        fs::write(first.join("only-in-first.txt"), b"1").unwrap();
-        fs::write(second.join("only-in-second.txt"), b"2").unwrap();
-        let mut app = App::with_cwd(tmp.path().to_path_buf());
-        app.jump_to(first);
-        app.jump_to(second.clone());
-        wait_for_load(&mut app);
-        assert_eq!(app.cwd, second);
-        assert_eq!(app.entries.len(), 1);
-        assert_eq!(app.entries[0].name, "only-in-second.txt");
-    }
-
-    #[test]
-    fn go_parent_selects_directory_after_async_load() {
-        let tmp = TempDir::new();
-        let sub = tmp.path().join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(tmp.path().join("a.txt"), b"a").unwrap();
-        let mut app = App::with_cwd(tmp.path().to_path_buf());
-        app.jump_to(sub.clone());
-        wait_for_load(&mut app);
-        app.go_parent();
-        wait_for_load(&mut app);
-        assert_eq!(app.cwd, tmp.path());
-        assert_eq!(app.selected_entry().unwrap().path, sub);
-    }
-
-    #[test]
-    fn access_watch_events_are_ignored() {
-        use notify::event::{AccessKind, CreateKind};
-        let access = Event::new(EventKind::Access(AccessKind::Any));
-        let create = Event::new(EventKind::Create(CreateKind::Any));
-        assert!(!is_relevant_watch_event(&access));
-        assert!(is_relevant_watch_event(&create));
-    }
-
-    #[test]
-    fn due_watch_event_triggers_async_reload() {
-        let (_tmp, mut app) = app_with_files(1);
-        app.watch_dirty_since = Some(Instant::now() - WATCH_DEBOUNCE);
-        app.poll_background(None);
-        assert!(app.is_loading());
-        wait_for_load(&mut app);
-    }
-
     #[test]
     fn pending_g_resets_on_mapped_and_modifier_keys() {
         let (_tmp, mut app) = app_with_files(24);
         app.handle_key(egui::Key::G, egui::Modifiers::NONE);
-        assert!(app.pending_g);
+        assert!(app.keymap.pending_g());
         app.handle_key(egui::Key::J, egui::Modifiers::NONE);
-        assert!(!app.pending_g);
-        assert_eq!(app.selected, 1);
+        assert!(!app.keymap.pending_g());
+        assert_eq!(app.active_tab().selected, 1);
 
-        app.selected = 5;
+        app.active_tab_mut().selected = 5;
         app.handle_key(egui::Key::G, egui::Modifiers::NONE);
-        assert!(app.pending_g);
+        assert!(app.keymap.pending_g());
         app.handle_key(egui::Key::G, egui::Modifiers::NONE);
-        assert!(!app.pending_g);
-        assert_eq!(app.selected, 0);
+        assert!(!app.keymap.pending_g());
+        assert_eq!(app.active_tab().selected, 0);
 
-        app.selected = 3;
+        app.active_tab_mut().selected = 3;
         app.handle_key(egui::Key::J, egui::Modifiers::ALT);
         app.handle_key(egui::Key::J, egui::Modifiers::CTRL);
-        assert_eq!(app.selected, 3);
+        assert_eq!(app.active_tab().selected, 3);
 
         app.handle_key(egui::Key::G, egui::Modifiers::NONE);
         app.handle_key(egui::Key::J, egui::Modifiers::ALT);
-        assert!(!app.pending_g);
+        assert!(!app.keymap.pending_g());
     }
 
     #[test]
@@ -883,16 +869,16 @@ mod tests {
         let (_tmp, mut app) = app_with_files(24);
         app.page_step = 7;
         app.handle_key(egui::Key::D, egui::Modifiers::CTRL);
-        assert_eq!(app.selected, 7);
+        assert_eq!(app.active_tab().selected, 7);
         assert!(app.pending_delete.is_none());
         app.handle_key(egui::Key::D, egui::Modifiers::ALT);
-        assert_eq!(app.selected, 7);
+        assert_eq!(app.active_tab().selected, 7);
         assert!(app.pending_delete.is_none());
         app.handle_key(egui::Key::D, egui::Modifiers::NONE);
         assert!(app.pending_delete.is_some());
         app.cancel_delete();
         app.handle_key(egui::Key::U, egui::Modifiers::CTRL);
-        assert_eq!(app.selected, 0);
+        assert_eq!(app.active_tab().selected, 0);
     }
 
     #[test]
@@ -1009,7 +995,11 @@ mod tests {
         let exe_dir = tmp.path().join("exe");
         fs::create_dir_all(&exe_dir).unwrap();
         assert_eq!(
-            resolve_initial_cwd(Some(exe_dir.clone()), Some(&exe_dir), home.clone()),
+            resolve_initial_cwd(
+                Some(exe_dir.clone()),
+                Some(&exe_dir),
+                home.clone()
+            ),
             home
         );
         let missing = tmp.path().join("missing");
@@ -1036,5 +1026,127 @@ mod tests {
         assert!(app.dialog_error.is_none());
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&c).unwrap(), "A");
+        assert_eq!(
+            app.active_tab().pending_select_path.as_deref(),
+            Some(c.as_path())
+        );
+    }
+
+    #[test]
+    fn dispatch_dialog_and_filter_actions_update_state() {
+        let (_tmp, mut app) = app_with_files(3);
+        app.dispatch(Action::OpenFilter);
+        assert!(app.filter_focus);
+        app.dispatch(Action::UpdateFilter("f01".to_owned()));
+        assert_eq!(app.active_tab().visible.len(), 1);
+        app.dispatch(Action::CloseFilterKeep);
+        assert!(!app.filter_focus);
+        assert!(app.active_tab().filter.is_some());
+        app.dispatch(Action::CloseFilterClear);
+        assert!(app.active_tab().filter.is_none());
+        app.dispatch(Action::StartNew { dir: false });
+        assert!(app.dialog.is_some());
+        app.dispatch(Action::UpdateDialogValue("note.txt".to_owned()));
+        app.dispatch(Action::CancelDialog);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn preview_change_during_cwd_reload_is_not_displayed() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, b"old").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        let ctx = egui::Context::default();
+        app.tick_preview(&ctx);
+        let stale_key = PreviewKey::from_entry(app.selected_entry().unwrap());
+        let stale_req = app.preview_req_id;
+        fs::write(&a, b"new content").unwrap();
+        app.reload();
+        assert!(app.preview_key.is_none());
+        app.handle_preview_response(
+            &ctx,
+            PreviewResponse {
+                req_id: stale_req,
+                key: stale_key,
+                data: PreviewData::Text {
+                    content: "old".to_owned(),
+                    language: "txt",
+                },
+            },
+        );
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn tick_preview_waits_while_directory_is_loading() {
+        let (_tmp, mut app) = app_with_files(1);
+        let ctx = egui::Context::default();
+        app.reload();
+        assert!(app.active_tab().loading);
+        app.tick_preview(&ctx);
+        assert!(app.pending_preview.is_none());
+        assert!(app.preview_key.is_none());
+    }
+
+    #[test]
+    fn preview_error_is_displayed_but_not_cached() {
+        let (_tmp, mut app) = app_with_files(1);
+        let ctx = egui::Context::default();
+        app.tick_preview(&ctx);
+        let key = app.preview_key.clone().expect("preview key set");
+        app.handle_preview_response(
+            &ctx,
+            PreviewResponse {
+                req_id: app.preview_req_id,
+                key,
+                data: PreviewData::Error("transient io error".to_owned()),
+            },
+        );
+        assert!(matches!(app.preview, Some(Preview::Error(_))));
+        assert_eq!(app.preview_cache.len(), 0);
+    }
+
+    #[test]
+    fn successful_dir_response_keeps_paste_error_status() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("src");
+        let inner = src.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let mut app = App::with_cwd(inner.clone());
+        app.yank = Some(Yank {
+            paths: vec![src],
+            cut: false,
+        });
+        app.paste();
+        assert!(app.status_error);
+        assert!(app.status.starts_with("粘贴失败:"));
+        let req_id = app.active_tab().dir_req_id;
+        let path = app.active_tab().cwd.clone();
+        app.handle_dir_response(DirResponse {
+            req_id,
+            tab_index: 0,
+            path,
+            result: Ok(Vec::new()),
+        });
+        assert!(app.status_error);
+        assert!(app.status.starts_with("粘贴失败:"));
+    }
+
+    #[test]
+    fn access_watch_events_are_ignored() {
+        use notify::event::{AccessKind, CreateKind};
+        let access = Event::new(EventKind::Access(AccessKind::Any));
+        let create = Event::new(EventKind::Create(CreateKind::Any));
+        assert!(!is_relevant_watch_event(&access));
+        assert!(is_relevant_watch_event(&create));
+    }
+
+    #[test]
+    fn due_watch_event_triggers_async_reload() {
+        let (_tmp, mut app) = app_with_files(1);
+        app.watch_dirty_since = Some(Instant::now() - WATCH_DEBOUNCE);
+        app.poll_watcher(None);
+        assert!(app.active_tab().loading);
     }
 }

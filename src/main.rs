@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod action;
 mod app;
 mod fs_util;
+mod keymap;
 mod preview;
+mod tab;
 mod ui;
+mod worker;
 
 use std::sync::Arc;
 

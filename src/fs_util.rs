@@ -103,15 +103,15 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let path = item.path();
-        let kind = match item.file_type() {
-            Ok(ft) if ft.is_symlink() => {
-                if path.is_dir() {
+        let kind = match meta.as_ref().map(fs::Metadata::file_type) {
+            Some(ft) if ft.is_symlink() => {
+                if fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
                     Kind::Dir
                 } else {
                     Kind::Link
                 }
             }
-            Ok(ft) if ft.is_dir() => Kind::Dir,
+            Some(ft) if ft.is_dir() => Kind::Dir,
             _ => Kind::File,
         };
         entries.push(Entry {
@@ -123,12 +123,8 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             hidden,
         });
     }
-    entries.sort_by(|a, b| {
-        let a_file = a.kind != Kind::Dir;
-        let b_file = b.kind != Kind::Dir;
-        a_file
-            .cmp(&b_file)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    entries.sort_by_cached_key(|entry| {
+        (entry.kind != Kind::Dir, entry.name.to_lowercase())
     });
     Ok(entries)
 }

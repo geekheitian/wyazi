@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, FontId, Key, Sense};
 
+use crate::action::Action;
 use crate::app::{App, Dialog};
 use crate::fs_util::{self, Kind};
 use crate::preview::Preview;
@@ -15,37 +16,70 @@ fn search_id() -> egui::Id {
 }
 
 pub fn draw(app: &mut App, ui: &mut egui::Ui) {
-    app.poll_background(Some(ui.ctx()));
-    handle_input(app, ui.ctx());
-    app.update_preview(ui.ctx());
+    let ctx = ui.ctx().clone();
+    app.poll_events(&ctx);
 
-    top_bar(app, ui);
+    let mut actions = Vec::new();
+    handle_input(app, &ctx, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
+
+    top_bar(app, ui, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
+
+    app.tick_preview(&ctx);
+
     status_bar(app, ui);
     preview_panel(app, ui);
-    file_list(app, ui);
-    dialog_window(app, ui.ctx());
-    delete_confirm_window(app, ui.ctx());
+    file_list(app, ui, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
+
+    dialog_window(app, &ctx, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
+    delete_confirm_window(app, &ctx, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
 }
 
-fn handle_input(app: &mut App, ctx: &egui::Context) {
+fn dispatch_actions(
+    app: &mut App,
+    actions: &mut Vec<Action>,
+    ctx: &egui::Context,
+) {
+    if actions.is_empty() {
+        return;
+    }
+    for action in actions.drain(..) {
+        app.dispatch(action);
+    }
+    ctx.request_repaint();
+}
+
+fn handle_input(
+    app: &mut App,
+    ctx: &egui::Context,
+    actions: &mut Vec<Action>,
+) {
     let events = ctx.input(|i| i.events.clone());
+    let mut ime_composing = app.ime_composing;
 
     for event in &events {
         if let egui::Event::Ime(ime) = event {
             match ime {
                 egui::ImeEvent::Preedit { text, .. } => {
-                    app.ime_composing = !text.is_empty();
+                    ime_composing = !text.is_empty();
                 }
                 egui::ImeEvent::Commit(_) => {
-                    app.ime_composing = false;
+                    ime_composing = false;
                 }
                 #[allow(deprecated)]
                 egui::ImeEvent::Disabled => {
-                    app.ime_composing = false;
+                    ime_composing = false;
                 }
                 _ => {}
             }
         }
+    }
+    if ime_composing != app.ime_composing {
+        actions.push(Action::SetImeComposing(ime_composing));
     }
 
     if app.dialog.is_some() {
@@ -56,10 +90,8 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
                 ..
             } = event
             {
-                app.dialog = None;
-                app.dialog_error = None;
-                app.dialog_focus = false;
-                app.ime_composing = false;
+                actions.push(Action::CancelDialog);
+                break;
             }
         }
         return;
@@ -80,11 +112,11 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
                 Key::Y | Key::Enter
                     if !modifiers.ctrl && !modifiers.alt && !modifiers.command =>
                 {
-                    app.confirm_delete();
+                    actions.push(Action::ConfirmDelete);
                     break;
                 }
                 Key::N | Key::Escape => {
-                    app.cancel_delete();
+                    actions.push(Action::CancelDelete);
                     break;
                 }
                 _ => {}
@@ -107,33 +139,31 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
             };
             match key {
                 Key::Escape => {
-                    app.filter = None;
-                    app.filter_focus = false;
-                    app.recompute_visible();
+                    actions.push(Action::CloseFilterClear);
                     ctx.memory_mut(|m| m.surrender_focus(search_id()));
                 }
                 Key::Enter => {
-                    if app.ime_composing || has_ime_event {
+                    if ime_composing || has_ime_event {
                         continue;
                     }
-                    app.filter_focus = false;
+                    actions.push(Action::CloseFilterKeep);
                     ctx.memory_mut(|m| m.surrender_focus(search_id()));
                 }
                 Key::ArrowDown => {
-                    if app.ime_composing || has_ime_event {
+                    if ime_composing || has_ime_event {
                         continue;
                     }
-                    app.filter_focus = false;
+                    actions.push(Action::CloseFilterKeep);
                     ctx.memory_mut(|m| m.surrender_focus(search_id()));
-                    app.move_sel(1);
+                    actions.push(Action::MoveSel(1));
                 }
                 Key::ArrowUp => {
-                    if app.ime_composing || has_ime_event {
+                    if ime_composing || has_ime_event {
                         continue;
                     }
-                    app.filter_focus = false;
+                    actions.push(Action::CloseFilterKeep);
                     ctx.memory_mut(|m| m.surrender_focus(search_id()));
-                    app.move_sel(-1);
+                    actions.push(Action::MoveSel(-1));
                 }
                 _ => {}
             }
@@ -141,6 +171,7 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
+    let page_step = app.page_step;
     for event in &events {
         if let egui::Event::Key {
             key,
@@ -148,33 +179,40 @@ fn handle_input(app: &mut App, ctx: &egui::Context) {
             modifiers,
             ..
         } = event
+            && let Some(action) =
+                app.keymap.resolve(*key, *modifiers, page_step)
         {
-            app.handle_key(*key, *modifiers);
+            let is_escape = matches!(action, Action::CloseFilterClear);
+            actions.push(action);
+            if is_escape {
+                actions.push(Action::ClearStatus);
+            }
         }
     }
 }
 
-fn top_bar(app: &mut App, ui: &mut egui::Ui) {
-    let mut go_parent = false;
-    let mut refresh = false;
-    let mut jump: Option<PathBuf> = None;
-    let mut toggle_hidden = false;
-    let mut search_open = false;
-    let mut search_close = false;
-    let mut search_text: Option<String> = None;
+fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let cwd = app.active_tab().cwd.clone();
+    let drives = app.drives.clone();
+    let show_hidden = app.show_hidden;
+    let filter = app.active_tab().filter.clone();
+    let filter_focus = app.filter_focus;
+    let visible_len = app.active_tab().visible.len();
+    let is_loading = app.active_tab().loading;
+    let mut panel_actions = Vec::new();
 
     egui::Panel::top("top_bar").show(ui, |ui| {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             if ui.button("↑").on_hover_text("上级 (h)").clicked() {
-                go_parent = true;
+                panel_actions.push(Action::GoParent);
             }
             if ui.button("⟳").on_hover_text("刷新").clicked() {
-                refresh = true;
+                panel_actions.push(Action::Reload);
             }
 
-            let cwd = app.cwd.clone();
-            let mut parts: Vec<PathBuf> = cwd.ancestors().map(|p| p.to_path_buf()).collect();
+            let mut parts: Vec<PathBuf> =
+                cwd.ancestors().map(|p| p.to_path_buf()).collect();
             parts.retain(|p| !p.as_os_str().is_empty());
             for path in parts.iter().rev() {
                 let label = path
@@ -182,96 +220,85 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
                 if ui.link(egui::RichText::new(label).monospace()).clicked() {
-                    jump = Some(path.clone());
+                    panel_actions.push(Action::JumpTo(path.clone()));
                 }
                 ui.label(egui::RichText::new("›").weak());
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut hidden = app.show_hidden;
-                if ui.checkbox(&mut hidden, "隐藏文件").changed() {
-                    toggle_hidden = true;
-                }
-                if ui.button("🔍").on_hover_text("过滤 (/)").clicked() {
-                    search_open = true;
-                }
-                let current = current_volume(&app.drives, &app.cwd).map(Path::to_path_buf);
-                egui::ComboBox::from_id_salt("drive_combo")
-                    .selected_text(
-                        current
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_else(|| volume_placeholder().to_owned()),
-                    )
-                    .width(80.0)
-                    .show_ui(ui, |ui| {
-                        for drive in &app.drives {
-                            if ui
-                                .selectable_label(false, drive.display().to_string())
-                                .clicked()
-                            {
-                                jump = Some(drive.clone());
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let mut hidden = show_hidden;
+                    if ui.checkbox(&mut hidden, "隐藏文件").changed() {
+                        panel_actions.push(Action::ToggleHidden);
+                    }
+                    if ui.button("🔍").on_hover_text("过滤 (/)").clicked() {
+                        panel_actions.push(Action::OpenFilter);
+                    }
+                    let current =
+                        current_volume(&drives, &cwd).map(Path::to_path_buf);
+                    egui::ComboBox::from_id_salt("drive_combo")
+                        .selected_text(
+                            current
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| {
+                                    volume_placeholder().to_owned()
+                                }),
+                        )
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for drive in &drives {
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        drive.display().to_string(),
+                                    )
+                                    .clicked()
+                                {
+                                    panel_actions
+                                        .push(Action::JumpTo(drive.clone()));
+                                }
                             }
-                        }
-                    });
-                if app.is_loading() {
-                    ui.spinner();
-                }
-                ui.weak(format!("{} 项", app.visible.len()));
-            });
+                        });
+                    if is_loading {
+                        ui.spinner();
+                    }
+                    ui.weak(format!("{visible_len} 项"));
+                },
+            );
         });
 
-        if app.filter.is_some() {
+        if let Some(filter_text) = filter {
             ui.horizontal(|ui| {
                 ui.label("过滤:");
-                let mut text = app.filter.clone().unwrap_or_default();
+                let mut text = filter_text;
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut text)
                         .id(search_id())
                         .hint_text("输入以过滤…")
                         .desired_width(320.0),
                 );
-                if app.filter_focus {
+                if filter_focus {
                     resp.request_focus();
                 }
                 if resp.changed() {
-                    search_text = Some(text);
+                    panel_actions.push(Action::UpdateFilter(text.clone()));
                 }
                 if ui.button("✕").clicked() {
-                    search_close = true;
+                    panel_actions.push(Action::CloseFilterClear);
+                    panel_actions.push(Action::MoveTo(0));
+                    ui.ctx()
+                        .memory_mut(|m| m.surrender_focus(search_id()));
                 }
             });
         }
         ui.add_space(2.0);
     });
 
-    app.filter_focus = false;
-    if go_parent {
-        app.go_parent();
+    if app.filter_focus {
+        actions.push(Action::SetFilterFocus(false));
     }
-    if refresh {
-        app.reload();
-    }
-    if let Some(path) = jump {
-        app.jump_to(path);
-    }
-    if toggle_hidden {
-        app.toggle_hidden();
-    }
-    if search_open {
-        app.filter = Some(String::new());
-        app.filter_focus = true;
-    }
-    if let Some(text) = search_text {
-        app.filter = Some(text);
-        app.selected = 0;
-        app.recompute_visible();
-    }
-    if search_close {
-        app.filter = None;
-        app.selected = 0;
-        app.recompute_visible();
-        ui.ctx().memory_mut(|m| m.surrender_focus(search_id()));
-    }
+    actions.extend(panel_actions);
 }
 
 fn volume_placeholder() -> &'static str {
@@ -295,7 +322,7 @@ fn current_volume<'a>(volumes: &'a [PathBuf], cwd: &Path) -> Option<&'a Path> {
         .map(PathBuf::as_path)
 }
 
-fn status_bar(app: &mut App, ui: &mut egui::Ui) {
+fn status_bar(app: &App, ui: &mut egui::Ui) {
     egui::Panel::bottom("status_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
             if app.status.is_empty() {
@@ -324,7 +351,7 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
+fn preview_panel(app: &App, ui: &mut egui::Ui) {
     egui::Panel::right("preview_panel")
         .resizable(true)
         .default_size(430.0)
@@ -351,7 +378,8 @@ fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let theme = egui_extras::syntax_highlighting::CodeTheme::dark(13.0);
+                            let theme =
+                                egui_extras::syntax_highlighting::CodeTheme::dark(13.0);
                             egui_extras::syntax_highlighting::code_view_ui(
                                 ui, &theme, content, language,
                             );
@@ -370,7 +398,10 @@ fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
                     )));
                 }
                 Some(Preview::Binary { size }) => {
-                    ui.label(format!("二进制文件 · {}", fs_util::human_size(*size)));
+                    ui.label(format!(
+                        "二进制文件 · {}",
+                        fs_util::human_size(*size)
+                    ));
                 }
                 Some(Preview::TooLarge { size, reason }) => {
                     ui.label(format!(
@@ -385,14 +416,19 @@ fn preview_panel(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-fn file_list(app: &mut App, ui: &mut egui::Ui) {
+fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let tab = app.active_tab();
+    let current_page_step = app.page_step;
     egui::CentralPanel::default().show(ui, |ui| {
-        if app.visible.is_empty() {
+        if tab.visible.is_empty() {
             ui.centered_and_justified(|ui| {
-                if app.is_loading() {
-                    ui.spinner();
+                if tab.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("加载中…");
+                    });
                 } else {
-                    ui.weak(if app.entries.is_empty() {
+                    ui.weak(if tab.entries.is_empty() {
                         "空目录"
                     } else {
                         "无匹配项"
@@ -404,59 +440,68 @@ fn file_list(app: &mut App, ui: &mut egui::Ui) {
 
         let mut clicked = None;
         let mut opened = None;
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(offset) = app.scroll_offset.take() {
+        let mut area =
+            egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(offset) = tab.scroll_offset {
             area = area.vertical_scroll_offset(offset);
         }
-        let out = area.show_rows(ui, ROW_HEIGHT, app.visible.len(), |ui, range| {
-                for row in range {
-                    let entry = &app.entries[app.visible[row]];
-                    let selected = row == app.selected;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ROW_HEIGHT),
-                        Sense::click(),
+        let out = area.show_rows(ui, ROW_HEIGHT, tab.visible.len(), |ui, range| {
+            for row in range {
+                let entry = &tab.entries[tab.visible[row]];
+                let selected = row == tab.selected;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), ROW_HEIGHT),
+                    Sense::click(),
+                );
+                if selected {
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(3),
+                        Color32::from_rgb(38, 79, 120),
                     );
-                    if selected {
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(3),
-                            Color32::from_rgb(38, 79, 120),
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(3),
-                            Color32::from_rgb(32, 32, 38),
-                        );
-                    }
-                    paint_row(ui, rect, entry, selected);
-                    if resp.clicked() {
-                        clicked = Some(row);
-                    }
-                    if resp.double_clicked() {
-                        opened = Some(row);
-                    }
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(3),
+                        Color32::from_rgb(32, 32, 38),
+                    );
                 }
-            });
+                paint_row(ui, rect, entry, selected);
+                if resp.clicked() {
+                    clicked = Some(row);
+                }
+                if resp.double_clicked() {
+                    opened = Some(row);
+                }
+            }
+        });
 
         let view_h = out.inner_rect.height();
         let half_page = ((view_h / ROW_HEIGHT).floor() as isize) / 2;
-        app.page_step = half_page.max(5);
-        if let Some(target) = app.scroll_to.take() {
+        let page_step = half_page.max(5);
+        if page_step != current_page_step {
+            actions.push(Action::SetPageStep(page_step));
+        }
+        if tab.scroll_offset.is_some() {
+            actions.push(Action::SetScrollOffset(None));
+        }
+        if let Some(target) = tab.scroll_to {
+            actions.push(Action::ClearScrollTo);
             let top = (out.state.clamped_offset().y / ROW_HEIGHT).floor() as usize;
             let visible = (view_h / ROW_HEIGHT).ceil() as usize + 1;
             if target < top || target >= top + visible {
-                app.scroll_offset = Some(((target as f32 * ROW_HEIGHT) - view_h / 2.0).max(0.0));
+                let offset =
+                    ((target as f32 * ROW_HEIGHT) - view_h / 2.0).max(0.0);
+                actions.push(Action::SetScrollOffset(Some(offset)));
                 ui.ctx().request_repaint();
             }
         }
 
         if let Some(row) = clicked {
-            app.move_to(row);
+            actions.push(Action::SelectRow(row));
         }
         if let Some(row) = opened {
-            app.move_to(row);
-            app.enter_selected();
+            actions.push(Action::OpenRow(row));
         }
     });
 }
@@ -499,7 +544,8 @@ fn paint_row(ui: &egui::Ui, rect: egui::Rect, entry: &fs_util::Entry, selected: 
     if entry.kind == Kind::Dir {
         name.push('/');
     }
-    let mut job = egui::text::LayoutJob::simple(name, font, name_color, f32::INFINITY);
+    let mut job =
+        egui::text::LayoutJob::simple(name, font, name_color, f32::INFINITY);
     job.wrap = egui::text::TextWrapping::truncate_at_width(name_width);
     let galley = painter.layout_job(job);
     let clip_rect = egui::Rect::from_min_max(
@@ -538,26 +584,27 @@ fn paint_row(ui: &egui::Ui, rect: egui::Rect, entry: &fs_util::Entry, selected: 
     );
 }
 
-fn dialog_window(app: &mut App, ctx: &egui::Context) {
-    let Some(mut dialog) = app.dialog.take() else {
+fn dialog_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some(dialog) = app.dialog.clone() else {
         return;
     };
-    let mut commit = false;
-    let mut cancel = false;
-    let mut clear_error = false;
-    let mut refocus = false;
-
     let (title, hint) = match &dialog {
         Dialog::Rename { .. } => ("重命名", "新名称"),
         Dialog::NewDir { .. } => ("新建文件夹", "文件夹名"),
         Dialog::NewFile { .. } => ("新建文件", "文件名"),
     };
-    let value = match &mut dialog {
-        Dialog::Rename { value, .. } | Dialog::NewDir { value } | Dialog::NewFile { value } => value,
+    let mut value = match &dialog {
+        Dialog::Rename { value, .. }
+        | Dialog::NewDir { value }
+        | Dialog::NewFile { value } => value.clone(),
     };
     let error_text = app.dialog_error.clone();
     let focus = app.dialog_focus;
     let ime_composing = app.ime_composing;
+    let mut clear_error = false;
+    let mut commit = false;
+    let mut cancel = false;
+    let mut refocus = false;
 
     egui::Window::new(title)
         .collapsible(false)
@@ -565,7 +612,7 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             let resp = ui.add(
-                egui::TextEdit::singleline(value)
+                egui::TextEdit::singleline(&mut value)
                     .hint_text(hint)
                     .desired_width(320.0),
             );
@@ -589,7 +636,11 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
                 }
             });
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
-            let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            let ime_event = ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Ime(_)))
+            });
             if ime_composing || ime_event {
                 if resp.lost_focus() {
                     refocus = true;
@@ -599,26 +650,20 @@ fn dialog_window(app: &mut App, ctx: &egui::Context) {
             }
         });
 
-    app.dialog_focus = refocus;
     if clear_error {
-        app.dialog_error = None;
+        actions.push(Action::UpdateDialogValue(value));
+    }
+    if refocus != focus {
+        actions.push(Action::SetDialogFocus(refocus));
     }
     if cancel {
-        app.dialog = None;
-        app.dialog_error = None;
-        app.dialog_focus = false;
-        app.ime_composing = false;
-        return;
-    }
-    if commit {
-        app.dialog = Some(dialog);
-        app.commit_dialog();
-    } else {
-        app.dialog = Some(dialog);
+        actions.push(Action::CancelDialog);
+    } else if commit {
+        actions.push(Action::CommitDialog);
     }
 }
 
-fn delete_confirm_window(app: &mut App, ctx: &egui::Context) {
+fn delete_confirm_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(pending) = app.pending_delete.clone() else {
         return;
     };
@@ -642,9 +687,9 @@ fn delete_confirm_window(app: &mut App, ctx: &egui::Context) {
             });
         });
     if confirm {
-        app.confirm_delete();
+        actions.push(Action::ConfirmDelete);
     } else if cancel {
-        app.cancel_delete();
+        actions.push(Action::CancelDelete);
     }
 }
 
