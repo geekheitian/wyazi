@@ -13,8 +13,8 @@ use crate::preview::{
 };
 use crate::tab::Tab;
 use crate::worker::{
-    DirRequest, DirResponse, DirWorker, PreviewRequest, PreviewResponse,
-    PreviewWorker,
+    DirRequest, DirResponse, DirTarget, DirWorker, PreviewRequest,
+    PreviewResponse, PreviewWorker,
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -52,6 +52,7 @@ pub struct App {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub show_hidden: bool,
+    pub three_pane: bool,
     pub drives: Vec<PathBuf>,
     pub preview: Option<Preview>,
     pub preview_path: Option<PathBuf>,
@@ -101,6 +102,7 @@ impl App {
             tabs: vec![Tab::new(cwd)],
             active_tab: 0,
             show_hidden: false,
+            three_pane: false,
             drives: fs_util::drives(),
             preview: None,
             preview_path: None,
@@ -190,9 +192,51 @@ impl App {
             tab_index,
             path: path.clone(),
             show_hidden: self.show_hidden,
+            target: DirTarget::Current,
             ctx: self.ctx.clone(),
         });
+        self.request_parent_dir();
         self.invalidate_preview(&path);
+    }
+
+    fn request_parent_dir(&mut self) {
+        if !self.three_pane {
+            return;
+        }
+        let cwd = self.active_tab().cwd.clone();
+        let Some(parent) = cwd.parent().map(Path::to_path_buf) else {
+            let tab = self.active_tab_mut();
+            tab.parent_cwd = None;
+            tab.parent_entries.clear();
+            tab.parent_loading = false;
+            tab.parent_req_id = tab.parent_req_id.wrapping_add(1);
+            return;
+        };
+        self.next_dir_req_id = self.next_dir_req_id.wrapping_add(1);
+        let req_id = self.next_dir_req_id;
+        let tab_index = self.active_tab;
+        let tab = self.active_tab_mut();
+        if tab.parent_cwd.as_deref() != Some(parent.as_path()) {
+            tab.parent_entries.clear();
+            tab.parent_cwd = Some(parent.clone());
+        }
+        tab.parent_loading = true;
+        tab.parent_req_id = req_id;
+        self.dir_worker.submit(DirRequest {
+            req_id,
+            tab_index,
+            path: parent,
+            show_hidden: self.show_hidden,
+            target: DirTarget::Parent,
+            ctx: self.ctx.clone(),
+        });
+    }
+
+    pub fn toggle_three_pane(&mut self) {
+        self.three_pane = !self.three_pane;
+        if self.three_pane {
+            self.request_parent_dir();
+        }
     }
 
     fn invalidate_preview(&mut self, cwd: &Path) {
@@ -283,6 +327,20 @@ impl App {
         let tab_index = response.tab_index;
         let outcome = match self.tabs.get_mut(tab_index) {
             Some(tab) => {
+                if response.target == DirTarget::Parent {
+                    if tab.parent_req_id != response.req_id
+                        || tab.parent_cwd.as_deref()
+                            != Some(response.path.as_path())
+                    {
+                        return;
+                    }
+                    tab.parent_loading = false;
+                    match response.result {
+                        Ok(entries) => tab.parent_entries = entries,
+                        Err(_) => tab.parent_entries.clear(),
+                    }
+                    return;
+                }
                 if tab.dir_req_id != response.req_id
                     || tab.cwd != response.path
                 {
@@ -353,7 +411,7 @@ impl App {
             }
             return;
         };
-        let key = PreviewKey::from_entry(&entry);
+        let key = PreviewKey::from_entry(&entry, self.show_hidden);
         if self.preview_key.as_ref() != Some(&key) {
             self.preview_key = Some(key.clone());
             self.preview_req_id = self.preview_req_id.wrapping_add(1);
@@ -379,6 +437,7 @@ impl App {
                 if let Some(pending) = pending {
                     self.preview_worker.submit(PreviewRequest {
                         req_id: pending.req_id,
+                        show_hidden: pending.cache_key.show_hidden,
                         entry: pending.entry,
                         key: pending.cache_key,
                         ctx: Some(ctx.clone()),
@@ -671,6 +730,7 @@ impl App {
             Action::JumpTo(path) => self.jump_to(path),
             Action::Reload => self.reload(),
             Action::ToggleHidden => self.toggle_hidden(),
+            Action::ToggleThreePane => self.toggle_three_pane(),
             Action::Yank { cut } => self.yank_selected(cut),
             Action::Paste => self.paste(),
             Action::RequestDelete => self.request_delete(),
@@ -1059,7 +1119,8 @@ mod tests {
         let mut app = App::with_cwd(tmp.path().to_path_buf());
         let ctx = egui::Context::default();
         app.tick_preview(&ctx);
-        let stale_key = PreviewKey::from_entry(app.selected_entry().unwrap());
+        let stale_key =
+            PreviewKey::from_entry(app.selected_entry().unwrap(), false);
         let stale_req = app.preview_req_id;
         fs::write(&a, b"new content").unwrap();
         app.reload();
@@ -1072,6 +1133,7 @@ mod tests {
                 data: PreviewData::Text {
                     content: "old".to_owned(),
                     language: "txt",
+                    encoding: "UTF-8",
                 },
             },
         );
@@ -1127,6 +1189,7 @@ mod tests {
             req_id,
             tab_index: 0,
             path,
+            target: DirTarget::Current,
             result: Ok(Vec::new()),
         });
         assert!(app.status_error);
@@ -1148,5 +1211,123 @@ mod tests {
         app.watch_dirty_since = Some(Instant::now() - WATCH_DEBOUNCE);
         app.poll_watcher(None);
         assert!(app.active_tab().loading);
+    }
+
+    fn collect_dir_responses(app: &mut App, wait: Duration) -> Vec<DirResponse> {
+        let deadline = Instant::now() + wait;
+        let mut responses = Vec::new();
+        loop {
+            while let Ok(response) = app.dir_worker.try_recv() {
+                responses.push(response);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        responses
+    }
+
+    #[test]
+    fn two_pane_mode_never_requests_parent_directory() {
+        let tmp = TempDir::new();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        let mut app = App::with_cwd(child);
+        assert!(!app.three_pane);
+        app.reload();
+        let responses = collect_dir_responses(&mut app, Duration::from_millis(150));
+        assert!(!responses.is_empty());
+        assert!(
+            responses
+                .iter()
+                .all(|response| response.target == DirTarget::Current),
+            "two-pane mode must not submit Parent requests"
+        );
+        assert!(app.active_tab().parent_cwd.is_none());
+        assert!(app.active_tab().parent_entries.is_empty());
+    }
+
+    #[test]
+    fn enabling_three_pane_loads_parent_directory_asynchronously() {
+        let tmp = TempDir::new();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        let sibling = tmp.path().join("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let mut app = App::with_cwd(child.clone());
+        app.dispatch(Action::ToggleThreePane);
+        assert!(app.three_pane);
+        assert_eq!(
+            app.active_tab().parent_cwd.as_deref(),
+            Some(tmp.path())
+        );
+        // Wait for the parent request submitted on toggle.
+        let responses =
+            collect_dir_responses(&mut app, Duration::from_millis(300));
+        let parent = responses
+            .iter()
+            .find(|response| response.target == DirTarget::Parent)
+            .expect("parent request should be submitted");
+        assert_eq!(parent.path, tmp.path());
+        for response in responses {
+            app.handle_dir_response(response);
+        }
+        let tab = app.active_tab();
+        assert!(!tab.parent_loading);
+        assert_eq!(tab.parent_cwd.as_deref(), Some(tmp.path()));
+        assert!(
+            tab.parent_entries.iter().any(|entry| entry.path == sibling),
+            "parent entries should include sibling directories"
+        );
+    }
+
+    #[test]
+    fn stale_parent_response_is_discarded() {
+        let tmp = TempDir::new();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        let mut app = App::with_cwd(child);
+        app.dispatch(Action::ToggleThreePane);
+        let current_id = app.active_tab().parent_req_id;
+        let stale_id = current_id - 1;
+        let parent_path = app.active_tab().parent_cwd.clone().unwrap();
+        let junk = Entry {
+            name: "stale".to_owned(),
+            path: parent_path.join("stale"),
+            kind: fs_util::Kind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        };
+        app.handle_dir_response(DirResponse {
+            req_id: stale_id,
+            tab_index: 0,
+            path: parent_path.clone(),
+            target: DirTarget::Parent,
+            result: Ok(vec![junk]),
+        });
+        assert!(app.active_tab().parent_entries.is_empty());
+        assert!(app.active_tab().parent_loading);
+
+        let fresh_path = parent_path.join("fresh");
+        app.handle_dir_response(DirResponse {
+            req_id: current_id,
+            tab_index: 0,
+            path: parent_path,
+            target: DirTarget::Parent,
+            result: Ok(vec![Entry {
+                name: "fresh".to_owned(),
+                path: fresh_path,
+                kind: fs_util::Kind::Dir,
+                size: 0,
+                modified: None,
+                hidden: false,
+            }]),
+        });
+        let tab = app.active_tab();
+        assert!(!tab.parent_loading);
+        assert_eq!(tab.parent_entries.len(), 1);
+        assert_eq!(tab.parent_entries[0].name, "fresh");
     }
 }

@@ -66,6 +66,7 @@ impl Keymap {
             Key::A if plain && modifiers.shift => Some(Action::StartNew { dir: true }),
             Key::A if unmodified => Some(Action::StartNew { dir: false }),
             Key::Period if plain => Some(Action::ToggleHidden),
+            Key::Backslash if plain => Some(Action::ToggleThreePane),
             Key::Slash if plain => Some(Action::OpenFilter),
             Key::Escape if plain => Some(Action::CloseFilterClear),
             _ => None,
@@ -130,6 +131,17 @@ mod tests {
         assert_eq!(map.resolve(Key::D, Modifiers::COMMAND, 2), Some(Action::MoveSel(5)));
         assert_eq!(map.resolve(Key::U, Modifiers::COMMAND, 2), Some(Action::MoveSel(-5)));
         assert_eq!(map.resolve(Key::D, Modifiers::ALT, 7), None);
+    }
+
+    #[test]
+    fn backslash_toggles_three_pane() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::Backslash, Modifiers::NONE, 5),
+            Some(Action::ToggleThreePane)
+        );
+        assert_eq!(map.resolve(Key::Backslash, Modifiers::COMMAND, 5), None);
+        assert_eq!(map.resolve(Key::Backslash, Modifiers::ALT, 5), None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub enum Action {
     JumpTo(PathBuf),
     Reload,
     ToggleHidden,
+    ToggleThreePane,
     Yank { cut: bool },
     Paste,
     RequestDelete,

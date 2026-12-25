@@ -2,25 +2,41 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::fs_util::Entry;
+use image::ImageDecoder;
+
+use crate::fs_util::{self, Entry, Kind};
 
 const MAX_TEXT: u64 = 512 * 1024;
 const MAX_IMAGE: u64 = 32 * 1024 * 1024;
 const MAX_LINE_LEN: usize = 4096;
 const MAX_LINES: usize = 10_000;
+pub const MAX_DIR_SCAN: usize = 1000;
+pub const MAX_DIR_PREVIEW_ITEMS: usize = 200;
+const MAX_IMAGE_DIM: u32 = 1600;
 pub const PREVIEW_CACHE_CAPACITY: usize = 24;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirPreviewItem {
+    pub name: String,
+    pub kind: Kind,
+}
 
 pub enum PreviewData {
     Dir {
-        count: usize,
+        total: usize,
+        entries: Vec<DirPreviewItem>,
+        truncated: bool,
     },
     Text {
         content: String,
         language: &'static str,
+        encoding: &'static str,
     },
     Image {
         width: usize,
         height: usize,
+        orig_width: u32,
+        orig_height: u32,
         rgba: Vec<u8>,
     },
     Binary {
@@ -36,14 +52,19 @@ pub enum PreviewData {
 #[derive(Clone)]
 pub enum Preview {
     Dir {
-        count: usize,
+        total: usize,
+        entries: Vec<DirPreviewItem>,
+        truncated: bool,
     },
     Text {
         content: String,
         language: &'static str,
+        encoding: &'static str,
     },
     Image {
         texture: egui::TextureHandle,
+        orig_width: u32,
+        orig_height: u32,
     },
     Binary {
         size: u64,
@@ -58,13 +79,29 @@ pub enum Preview {
 impl Preview {
     pub fn from_data(ctx: &egui::Context, path: &Path, data: PreviewData) -> Self {
         match data {
-            PreviewData::Dir { count } => Preview::Dir { count },
-            PreviewData::Text { content, language } => {
-                Preview::Text { content, language }
-            }
+            PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            } => Preview::Dir {
+                total,
+                entries,
+                truncated,
+            },
+            PreviewData::Text {
+                content,
+                language,
+                encoding,
+            } => Preview::Text {
+                content,
+                language,
+                encoding,
+            },
             PreviewData::Image {
                 width,
                 height,
+                orig_width,
+                orig_height,
                 rgba,
             } => {
                 let color_image =
@@ -74,7 +111,11 @@ impl Preview {
                     color_image,
                     egui::TextureOptions::LINEAR,
                 );
-                Preview::Image { texture }
+                Preview::Image {
+                    texture,
+                    orig_width,
+                    orig_height,
+                }
             }
             PreviewData::Binary { size } => Preview::Binary { size },
             PreviewData::TooLarge { size, reason } => {
@@ -86,30 +127,75 @@ impl Preview {
 }
 
 pub trait Previewer: Send + Sync {
-    fn preview(&self, entry: &Entry) -> Option<PreviewData>;
+    fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData>;
 }
 
 pub struct DirPreviewer;
 
 impl Previewer for DirPreviewer {
-    fn preview(&self, entry: &Entry) -> Option<PreviewData> {
+    fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData> {
         if !entry.is_dir() {
             return None;
         }
-        let data = match std::fs::read_dir(&entry.path) {
-            Ok(items) => PreviewData::Dir {
-                count: items.count(),
-            },
-            Err(err) => PreviewData::Error(format!("无法读取目录: {err}")),
+        let items = match std::fs::read_dir(&entry.path) {
+            Ok(items) => items,
+            Err(err) => {
+                return Some(PreviewData::Error(format!(
+                    "无法读取目录: {err}"
+                )));
+            }
         };
-        Some(data)
+        let mut total = 0usize;
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for item in items {
+            let Ok(item) = item else { continue };
+            let name = item.file_name().to_string_lossy().into_owned();
+            let meta = item.metadata().ok();
+            if !show_hidden && fs_util::is_hidden(&name, meta.as_ref()) {
+                continue;
+            }
+            if total >= MAX_DIR_SCAN {
+                truncated = true;
+                break;
+            }
+            total += 1;
+            let kind = classify_kind(&item.path(), meta.as_ref());
+            entries.push(DirPreviewItem { name, kind });
+        }
+        entries.sort_by_cached_key(|item| {
+            (item.kind != Kind::Dir, item.name.to_lowercase())
+        });
+        if entries.len() > MAX_DIR_PREVIEW_ITEMS {
+            entries.truncate(MAX_DIR_PREVIEW_ITEMS);
+            truncated = true;
+        }
+        Some(PreviewData::Dir {
+            total,
+            entries,
+            truncated,
+        })
+    }
+}
+
+fn classify_kind(path: &Path, meta: Option<&std::fs::Metadata>) -> Kind {
+    match meta.map(std::fs::Metadata::file_type) {
+        Some(ft) if ft.is_symlink() => {
+            if std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+                Kind::Dir
+            } else {
+                Kind::Link
+            }
+        }
+        Some(ft) if ft.is_dir() => Kind::Dir,
+        _ => Kind::File,
     }
 }
 
 pub struct ImagePreviewer;
 
 impl Previewer for ImagePreviewer {
-    fn preview(&self, entry: &Entry) -> Option<PreviewData> {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
         if entry.is_dir() || !is_image(&entry.path) {
             return None;
         }
@@ -119,14 +205,14 @@ impl Previewer for ImagePreviewer {
                 reason: "文件过大",
             });
         }
-        let data = match image::open(&entry.path) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let (width, height) = rgba.dimensions();
+        let data = match load_image(&entry.path) {
+            Ok((width, height, orig_width, orig_height, rgba)) => {
                 PreviewData::Image {
-                    width: width as usize,
-                    height: height as usize,
-                    rgba: rgba.into_raw(),
+                    width,
+                    height,
+                    orig_width,
+                    orig_height,
+                    rgba,
                 }
             }
             Err(err) => PreviewData::Error(format!("图片加载失败: {err}")),
@@ -135,10 +221,42 @@ impl Previewer for ImagePreviewer {
     }
 }
 
+fn load_image(
+    path: &Path,
+) -> Result<(usize, usize, u32, u32, Vec<u8>), String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|err| err.to_string())?
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|err| err.to_string())?;
+    img.apply_orientation(orientation);
+    let orig_width = img.width();
+    let orig_height = img.height();
+    let img = if orig_width > MAX_IMAGE_DIM || orig_height > MAX_IMAGE_DIM {
+        img.thumbnail(MAX_IMAGE_DIM, MAX_IMAGE_DIM)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok((
+        width as usize,
+        height as usize,
+        orig_width,
+        orig_height,
+        rgba.into_raw(),
+    ))
+}
+
 pub struct TextPreviewer;
 
 impl Previewer for TextPreviewer {
-    fn preview(&self, entry: &Entry) -> Option<PreviewData> {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
         if entry.is_dir() || is_image(&entry.path) {
             return None;
         }
@@ -169,8 +287,10 @@ impl PreviewPipeline {
         Self { previewers }
     }
 
-    pub fn preview(&self, entry: &Entry) -> Option<PreviewData> {
-        self.previewers.iter().find_map(|previewer| previewer.preview(entry))
+    pub fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData> {
+        self.previewers
+            .iter()
+            .find_map(|previewer| previewer.preview(entry, show_hidden))
     }
 }
 
@@ -196,24 +316,64 @@ fn load_file_data(path: &Path, size: u64) -> PreviewData {
             reason: "文件过大",
         };
     }
-    if bytes.iter().take(8192).any(|b| *b == 0) {
+    let Some((content, encoding)) = decode_text_bytes(&bytes) else {
         return PreviewData::Binary { size };
+    };
+    if exceeds_layout_limits(&content) {
+        return PreviewData::TooLarge {
+            size: size.max(content.len() as u64),
+            reason: "单行过长或行数过多",
+        };
     }
-    match String::from_utf8(bytes) {
-        Ok(content) => {
-            if exceeds_layout_limits(&content) {
-                return PreviewData::TooLarge {
-                    size: size.max(content.len() as u64),
-                    reason: "单行过长或行数过多",
-                };
-            }
-            PreviewData::Text {
-                content,
-                language: language_for(path),
-            }
-        }
-        Err(_) => PreviewData::Binary { size },
+    PreviewData::Text {
+        content,
+        language: language_for(path),
+        encoding,
     }
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> Option<(String, &'static str)> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let text = encoding_rs::UTF_16LE
+            .decode_without_bom_handling_and_without_replacement(rest)?;
+        return Some((text.into_owned(), "UTF-16LE"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let text = encoding_rs::UTF_16BE
+            .decode_without_bom_handling_and_without_replacement(rest)?;
+        return Some((text.into_owned(), "UTF-16BE"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(text) = std::str::from_utf8(rest)
+    {
+        return Some((text.to_owned(), "UTF-8"));
+    }
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && has_safe_control_ratio(text)
+    {
+        return Some((text.to_owned(), "UTF-8"));
+    }
+    let text = encoding_rs::GB18030
+        .decode_without_bom_handling_and_without_replacement(bytes)?;
+    if text.contains('\0') || !has_safe_control_ratio(&text) {
+        return None;
+    }
+    Some((text.into_owned(), "GB18030"))
+}
+
+fn has_safe_control_ratio(text: &str) -> bool {
+    let total = text.chars().count();
+    if total == 0 {
+        return true;
+    }
+    let abnormal = text
+        .chars()
+        .filter(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c'))
+        .count();
+    abnormal * 100 < total * 2
 }
 
 fn exceeds_layout_limits(content: &str) -> bool {
@@ -267,14 +427,16 @@ pub struct PreviewKey {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub show_hidden: bool,
 }
 
 impl PreviewKey {
-    pub fn from_entry(entry: &Entry) -> Self {
+    pub fn from_entry(entry: &Entry, show_hidden: bool) -> Self {
         Self {
             path: entry.path.clone(),
             size: entry.size,
             modified: entry.modified,
+            show_hidden,
         }
     }
 }
@@ -392,10 +554,15 @@ mod tests {
         fs::write(&path, b"fn main() {}\n").unwrap();
         let pipeline = PreviewPipeline::default_pipeline();
         let entry = file_entry(&path);
-        match pipeline.preview(&entry) {
-            Some(PreviewData::Text { content, language }) => {
+        match pipeline.preview(&entry, false) {
+            Some(PreviewData::Text {
+                content,
+                language,
+                encoding,
+            }) => {
                 assert_eq!(content, "fn main() {}\n");
                 assert_eq!(language, "rs");
+                assert_eq!(encoding, "UTF-8");
             }
             _ => panic!("expected text preview"),
         }
@@ -408,7 +575,7 @@ mod tests {
         fs::write(&path, [0u8, 1, 2, 3]).unwrap();
         let pipeline = PreviewPipeline::default_pipeline();
         let entry = file_entry(&path);
-        match pipeline.preview(&entry) {
+        match pipeline.preview(&entry, false) {
             Some(PreviewData::Binary { size }) => assert_eq!(size, 4),
             _ => panic!("expected binary preview"),
         }
@@ -423,7 +590,7 @@ mod tests {
         let pipeline = PreviewPipeline::default_pipeline();
         let mut entry = file_entry(&path);
         entry.size = 0;
-        match pipeline.preview(&entry) {
+        match pipeline.preview(&entry, false) {
             Some(PreviewData::TooLarge { size, reason }) => {
                 assert!(size > MAX_TEXT);
                 assert_eq!(reason, "文件过大");
@@ -441,7 +608,7 @@ mod tests {
         let pipeline = PreviewPipeline::default_pipeline();
         let mut entry = file_entry(&path);
         entry.size = 0;
-        match pipeline.preview(&entry) {
+        match pipeline.preview(&entry, false) {
             Some(PreviewData::TooLarge { reason, .. }) => {
                 assert_eq!(reason, "单行过长或行数过多");
             }
@@ -457,13 +624,21 @@ mod tests {
         fs::write(sub.join("a.txt"), b"a").unwrap();
         fs::write(sub.join("b.txt"), b"b").unwrap();
         let pipeline = PreviewPipeline::default_pipeline();
-        match pipeline.preview(&dir_entry(&sub)) {
-            Some(PreviewData::Dir { count }) => assert_eq!(count, 2),
+        match pipeline.preview(&dir_entry(&sub), false) {
+            Some(PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(total, 2);
+                assert_eq!(entries.len(), 2);
+                assert!(!truncated);
+            }
             _ => panic!("expected directory preview"),
         }
 
         let missing = tmp.path().join("missing");
-        match pipeline.preview(&dir_entry(&missing)) {
+        match pipeline.preview(&dir_entry(&missing), false) {
             Some(PreviewData::Error(message)) => {
                 assert!(message.contains("无法读取目录"));
             }
@@ -478,16 +653,19 @@ mod tests {
             path: PathBuf::from("/tmp/a.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         let key_b = PreviewKey {
             path: PathBuf::from("/tmp/b.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         let key_c = PreviewKey {
             path: PathBuf::from("/tmp/c.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 2 });
@@ -507,6 +685,7 @@ mod tests {
             path: PathBuf::from("/tmp/file.txt"),
             size: 4,
             modified,
+            show_hidden: false,
         };
         cache.insert(key.clone(), Preview::Binary { size: 4 });
         assert!(cache.get(&key).is_some());
@@ -531,16 +710,19 @@ mod tests {
             path: dir.join("a.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         let key_b = PreviewKey {
             path: dir.join("b.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         let key_other = PreviewKey {
             path: PathBuf::from("/tmp/other/c.txt"),
             size: 1,
             modified: None,
+            show_hidden: false,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 1 });
@@ -551,5 +733,170 @@ mod tests {
         cache.invalidate_dir(&dir);
         assert!(cache.get(&key_b).is_none());
         assert!(cache.get(&key_other).is_some());
+    }
+
+    #[test]
+    fn cache_key_distinguishes_show_hidden() {
+        let entry = Entry {
+            name: "dir".to_owned(),
+            path: PathBuf::from("/tmp/dir"),
+            kind: Kind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        };
+        let hidden_off = PreviewKey::from_entry(&entry, false);
+        let hidden_on = PreviewKey::from_entry(&entry, true);
+        assert_ne!(hidden_off, hidden_on);
+    }
+
+    #[test]
+    fn dir_previewer_sorts_dirs_first_and_respects_hidden() {
+        let tmp = TempDir::new();
+        fs::create_dir_all(tmp.path().join("zeta_dir")).unwrap();
+        fs::create_dir_all(tmp.path().join("alpha_dir")).unwrap();
+        fs::write(tmp.path().join("b.txt"), b"b").unwrap();
+        fs::write(tmp.path().join("A.txt"), b"a").unwrap();
+        fs::write(tmp.path().join(".secret"), b"s").unwrap();
+        let previewer = DirPreviewer;
+        let entry = dir_entry(tmp.path());
+
+        match previewer.preview(&entry, false) {
+            Some(PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(total, 4);
+                assert!(!truncated);
+                let names: Vec<&str> =
+                    entries.iter().map(|item| item.name.as_str()).collect();
+                assert_eq!(
+                    names,
+                    vec!["alpha_dir", "zeta_dir", "A.txt", "b.txt"]
+                );
+                assert_eq!(entries[0].kind, Kind::Dir);
+                assert_eq!(entries[2].kind, Kind::File);
+            }
+            _ => panic!("expected directory preview"),
+        }
+
+        match previewer.preview(&entry, true) {
+            Some(PreviewData::Dir { total, entries, .. }) => {
+                assert_eq!(total, 5);
+                assert!(
+                    entries.iter().any(|item| item.name == ".secret"),
+                    "hidden entry should be listed when show_hidden is true"
+                );
+            }
+            _ => panic!("expected directory preview"),
+        }
+    }
+
+    #[test]
+    fn dir_previewer_marks_truncated_beyond_preview_limit() {
+        let tmp = TempDir::new();
+        for i in 0..(MAX_DIR_PREVIEW_ITEMS + 5) {
+            fs::write(tmp.path().join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let previewer = DirPreviewer;
+        match previewer.preview(&dir_entry(tmp.path()), false) {
+            Some(PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(total, MAX_DIR_PREVIEW_ITEMS + 5);
+                assert_eq!(entries.len(), MAX_DIR_PREVIEW_ITEMS);
+                assert!(truncated);
+            }
+            _ => panic!("expected directory preview"),
+        }
+    }
+
+    #[test]
+    fn dir_previewer_stops_scanning_at_scan_limit() {
+        let tmp = TempDir::new();
+        for i in 0..(MAX_DIR_SCAN + 3) {
+            fs::write(tmp.path().join(format!("f{i:04}.txt")), b"x").unwrap();
+        }
+        let previewer = DirPreviewer;
+        match previewer.preview(&dir_entry(tmp.path()), false) {
+            Some(PreviewData::Dir {
+                total,
+                entries,
+                truncated,
+            }) => {
+                assert_eq!(total, MAX_DIR_SCAN);
+                assert_eq!(entries.len(), MAX_DIR_PREVIEW_ITEMS);
+                assert!(truncated);
+            }
+            _ => panic!("expected directory preview"),
+        }
+    }
+
+    #[test]
+    fn decode_text_bytes_detects_utf8_bom_and_binary() {
+        let (text, encoding) = decode_text_bytes(b"hello").unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(encoding, "UTF-8");
+
+        let (text, encoding) =
+            decode_text_bytes(b"\xEF\xBB\xBFhello").unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(encoding, "UTF-8");
+
+        assert!(decode_text_bytes(&[0, 1, 2, 3]).is_none());
+        assert!(decode_text_bytes(&[0x01, 0x02, 0x03]).is_none());
+    }
+
+    #[test]
+    fn decode_text_bytes_detects_gbk_chinese() {
+        let bytes = [0xC4, 0xE3, 0xBA, 0xC3];
+        let (text, encoding) = decode_text_bytes(&bytes).unwrap();
+        assert_eq!(text, "你好");
+        assert_eq!(encoding, "GB18030");
+    }
+
+    #[test]
+    fn decode_text_bytes_detects_utf16_bom_chinese() {
+        let le = [0xFF, 0xFE, 0x60, 0x4F, 0x7D, 0x59];
+        let (text, encoding) = decode_text_bytes(&le).unwrap();
+        assert_eq!(text, "你好");
+        assert_eq!(encoding, "UTF-16LE");
+
+        let be = [0xFE, 0xFF, 0x4F, 0x60, 0x59, 0x7D];
+        let (text, encoding) = decode_text_bytes(&be).unwrap();
+        assert_eq!(text, "你好");
+        assert_eq!(encoding, "UTF-16BE");
+    }
+
+    #[test]
+    fn image_previewer_downscales_large_image_and_records_original_size() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("big.png");
+        let img = image::RgbaImage::from_pixel(
+            2000,
+            1000,
+            image::Rgba([10, 20, 30, 255]),
+        );
+        img.save(&path).unwrap();
+        let previewer = ImagePreviewer;
+        match previewer.preview(&file_entry(&path), false) {
+            Some(PreviewData::Image {
+                width,
+                height,
+                orig_width,
+                orig_height,
+                rgba,
+            }) => {
+                assert_eq!(orig_width, 2000);
+                assert_eq!(orig_height, 1000);
+                assert!(width <= MAX_IMAGE_DIM as usize);
+                assert!(height <= MAX_IMAGE_DIM as usize);
+                assert_eq!(rgba.len(), width * height * 4);
+            }
+            _ => panic!("expected image preview"),
+        }
     }
 }

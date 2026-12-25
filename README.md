@@ -4,12 +4,17 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 
 ## Features (MVP)
 
-- Three-part layout: breadcrumb + file list + preview pane
+- Layout: breadcrumb + file list + preview pane, with a toggleable three-pane
+  Miller columns mode (parent directory | current directory | preview) that
+  falls back to two panes on narrow windows
 - Vim-style keyboard navigation
 - Async directory loading with debounced filesystem watching (auto-refresh)
-- Preview: syntax-highlighted text, images, binary/large-file fallbacks
+- Preview: syntax-highlighted text (UTF-8, GBK/GB18030, and UTF-16 with BOM),
+  directory child list preview with hidden-file awareness, EXIF-oriented image
+  previews downsampled in the background, binary/large-file fallbacks
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
 - Drive/volume switcher, hidden-file toggle, incremental filter
+- Smooth edge scrolling and collapsible breadcrumbs for deep paths
 - CJK fonts loaded from system fonts on Windows, macOS, and Linux
 
 ## Keybindings
@@ -26,6 +31,7 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `r` | rename |
 | `a` / `A` | new file / new folder |
 | `.` | toggle hidden files |
+| `\` | toggle 2-pane / 3-pane Miller columns |
 | `/` | filter, `Enter`/arrows leave the input, `Esc` to clear |
 | `Ctrl+r` | refresh |
 

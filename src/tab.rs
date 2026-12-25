@@ -14,6 +14,10 @@ pub struct Tab {
     pub loading: bool,
     pub dir_req_id: u64,
     pub pending_select_path: Option<PathBuf>,
+    pub parent_cwd: Option<PathBuf>,
+    pub parent_entries: Vec<Entry>,
+    pub parent_loading: bool,
+    pub parent_req_id: u64,
 }
 
 impl Tab {
@@ -29,6 +33,10 @@ impl Tab {
             loading: false,
             dir_req_id: 0,
             pending_select_path: None,
+            parent_cwd: None,
+            parent_entries: Vec::new(),
+            parent_loading: false,
+            parent_req_id: 0,
         }
     }
 

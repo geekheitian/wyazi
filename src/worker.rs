@@ -6,11 +6,18 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::fs_util::{self, Entry};
 use crate::preview::{PreviewData, PreviewKey, PreviewPipeline};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirTarget {
+    Current,
+    Parent,
+}
+
 pub struct DirRequest {
     pub req_id: u64,
     pub tab_index: usize,
     pub path: PathBuf,
     pub show_hidden: bool,
+    pub target: DirTarget,
     pub ctx: Option<egui::Context>,
 }
 
@@ -18,6 +25,7 @@ pub struct DirResponse {
     pub req_id: u64,
     pub tab_index: usize,
     pub path: PathBuf,
+    pub target: DirTarget,
     pub result: io::Result<Vec<Entry>>,
 }
 
@@ -62,12 +70,14 @@ fn dir_worker_loop(rx: Receiver<DirRequest>, tx: Sender<DirResponse>) {
         while let Ok(next) = rx.try_recv() {
             pending.push_back(next);
         }
+        let key = (request.tab_index, request.target);
         if let Some(index) = pending
             .iter()
-            .rposition(|queued| queued.tab_index == request.tab_index)
+            .rposition(|queued| (queued.tab_index, queued.target) == key)
             && let Some(newest) = pending.remove(index)
         {
-            pending.retain(|queued| queued.tab_index != request.tab_index);
+            pending
+                .retain(|queued| (queued.tab_index, queued.target) != key);
             request = newest;
         }
         let result = fs_util::read_dir(&request.path, request.show_hidden);
@@ -75,6 +85,7 @@ fn dir_worker_loop(rx: Receiver<DirRequest>, tx: Sender<DirResponse>) {
             req_id: request.req_id,
             tab_index: request.tab_index,
             path: request.path,
+            target: request.target,
             result,
         };
         if tx.send(response).is_err() {
@@ -90,6 +101,7 @@ pub struct PreviewRequest {
     pub req_id: u64,
     pub entry: Entry,
     pub key: PreviewKey,
+    pub show_hidden: bool,
     pub ctx: Option<egui::Context>,
 }
 
@@ -137,7 +149,7 @@ fn preview_worker_loop(
             request = next;
         }
         let data = pipeline
-            .preview(&request.entry)
+            .preview(&request.entry, request.show_hidden)
             .unwrap_or_else(|| PreviewData::Error("没有可用的预览器".to_owned()));
         let response = PreviewResponse {
             req_id: request.req_id,
@@ -212,6 +224,7 @@ mod tests {
             tab_index: 0,
             path: tmp.path().to_path_buf(),
             show_hidden: false,
+            target: DirTarget::Current,
             ctx: None,
         });
         let response = worker
@@ -220,6 +233,7 @@ mod tests {
             .expect("dir worker should respond");
         assert_eq!(response.req_id, 7);
         assert_eq!(response.tab_index, 0);
+        assert_eq!(response.target, DirTarget::Current);
         let entries = response.result.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "a.txt");
@@ -231,12 +245,13 @@ mod tests {
         let path = tmp.path().join("sample.rs");
         fs::write(&path, b"fn main() {}\n").unwrap();
         let entry = entry_for(&path);
-        let key = PreviewKey::from_entry(&entry);
+        let key = PreviewKey::from_entry(&entry, false);
         let worker = PreviewWorker::spawn(Arc::new(PreviewPipeline::default_pipeline()));
         worker.submit(PreviewRequest {
             req_id: 3,
             entry,
             key,
+            show_hidden: false,
             ctx: None,
         });
         let response = worker
@@ -245,9 +260,14 @@ mod tests {
             .expect("preview worker should respond");
         assert_eq!(response.req_id, 3);
         match response.data {
-            PreviewData::Text { content, language } => {
+            PreviewData::Text {
+                content,
+                language,
+                encoding,
+            } => {
                 assert_eq!(content, "fn main() {}\n");
                 assert_eq!(language, "rs");
+                assert_eq!(encoding, "UTF-8");
             }
             _ => panic!("expected text preview"),
         }
@@ -266,6 +286,7 @@ mod tests {
             req_id: stale_id,
             tab_index: 0,
             path: tmp.path().to_path_buf(),
+            target: DirTarget::Current,
             result: Ok(vec![junk]),
         });
         let tab = app.active_tab();
@@ -277,6 +298,7 @@ mod tests {
             req_id: current,
             tab_index: 0,
             path: tmp.path().to_path_buf(),
+            target: DirTarget::Current,
             result: Ok(vec![fresh]),
         });
         let tab = app.active_tab();
@@ -295,7 +317,7 @@ mod tests {
         let current = app.preview_req_id;
         let stale_id = current - 1;
         let entry = entry_for(&path);
-        let key = PreviewKey::from_entry(&entry);
+        let key = PreviewKey::from_entry(&entry, false);
         app.handle_preview_response(
             &ctx,
             PreviewResponse {
@@ -304,6 +326,7 @@ mod tests {
                 data: PreviewData::Text {
                     content: "stale".to_owned(),
                     language: "txt",
+                    encoding: "UTF-8",
                 },
             },
         );
@@ -318,6 +341,7 @@ mod tests {
                 data: PreviewData::Text {
                     content: "fresh".to_owned(),
                     language: "txt",
+                    encoding: "UTF-8",
                 },
             },
         );

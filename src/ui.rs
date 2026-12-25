@@ -5,10 +5,63 @@ use egui::{Align2, Color32, FontId, Key, Sense};
 use crate::action::Action;
 use crate::app::{App, Dialog};
 use crate::fs_util::{self, Kind};
-use crate::preview::Preview;
+use crate::preview::{
+    DirPreviewItem, MAX_DIR_PREVIEW_ITEMS, MAX_DIR_SCAN, Preview,
+};
 
 const ROW_HEIGHT: f32 = 22.0;
 const META_WIDTH: f32 = 140.0;
+const THREE_PANE_MIN_WIDTH: f32 = 960.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BreadcrumbSegment {
+    Path(PathBuf),
+    Ellipsis,
+}
+
+pub fn collapse_breadcrumbs(
+    parts: &[PathBuf],
+    max_segments: usize,
+) -> Vec<BreadcrumbSegment> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if max_segments < 2 || parts.len() <= max_segments {
+        return parts
+            .iter()
+            .cloned()
+            .map(BreadcrumbSegment::Path)
+            .collect();
+    }
+    let mut segments = Vec::with_capacity(max_segments + 1);
+    segments.push(BreadcrumbSegment::Path(parts[0].clone()));
+    segments.push(BreadcrumbSegment::Ellipsis);
+    let tail_start = parts.len() - (max_segments - 1);
+    segments.extend(
+        parts[tail_start..]
+            .iter()
+            .cloned()
+            .map(BreadcrumbSegment::Path),
+    );
+    segments
+}
+
+pub fn compute_edge_scroll_offset(
+    current_offset: f32,
+    view_height: f32,
+    row_height: f32,
+    target_row: usize,
+) -> Option<f32> {
+    let target_top = target_row as f32 * row_height;
+    let target_bottom = target_top + row_height;
+    if target_top < current_offset {
+        Some(target_top.max(0.0))
+    } else if target_bottom > current_offset + view_height {
+        Some((target_bottom - view_height).max(0.0))
+    } else {
+        None
+    }
+}
 
 fn search_id() -> egui::Id {
     #[allow(deprecated)]
@@ -29,7 +82,12 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     app.tick_preview(&ctx);
 
     status_bar(app, ui);
-    preview_panel(app, ui);
+    let content_width = ui.available_width();
+    if app.three_pane && content_width >= THREE_PANE_MIN_WIDTH {
+        parent_panel(app, ui, &mut actions);
+        dispatch_actions(app, &mut actions, &ctx);
+    }
+    preview_panel(app, ui, content_width);
     file_list(app, ui, &mut actions);
     dispatch_actions(app, &mut actions, &ctx);
 
@@ -195,6 +253,7 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let cwd = app.active_tab().cwd.clone();
     let drives = app.drives.clone();
     let show_hidden = app.show_hidden;
+    let three_pane = app.three_pane;
     let filter = app.active_tab().filter.clone();
     let filter_focus = app.filter_focus;
     let visible_len = app.active_tab().visible.len();
@@ -210,20 +269,62 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             if ui.button("⟳").on_hover_text("刷新").clicked() {
                 panel_actions.push(Action::Reload);
             }
-
-            let mut parts: Vec<PathBuf> =
-                cwd.ancestors().map(|p| p.to_path_buf()).collect();
-            parts.retain(|p| !p.as_os_str().is_empty());
-            for path in parts.iter().rev() {
-                let label = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                if ui.link(egui::RichText::new(label).monospace()).clicked() {
-                    panel_actions.push(Action::JumpTo(path.clone()));
-                }
-                ui.label(egui::RichText::new("›").weak());
+            if ui
+                .selectable_label(three_pane, "◫")
+                .on_hover_text("切换三栏 (\\)")
+                .clicked()
+            {
+                panel_actions.push(Action::ToggleThreePane);
             }
+
+            let available = ui.available_width();
+            let controls_budget =
+                (available * 0.4).clamp(180.0, 300.0);
+            let crumbs_budget = (available - controls_budget).max(60.0);
+            let max_segments =
+                ((crumbs_budget / 90.0).floor() as usize).max(2);
+            let mut parts: Vec<PathBuf> =
+                cwd.ancestors().map(Path::to_path_buf).collect();
+            parts.retain(|p| !p.as_os_str().is_empty());
+            parts.reverse();
+            let segments = collapse_breadcrumbs(&parts, max_segments);
+            ui.allocate_ui_with_layout(
+                egui::vec2(crumbs_budget, ui.available_height()),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    for (index, segment) in segments.iter().enumerate() {
+                        if index > 0 {
+                            ui.label(egui::RichText::new("›").weak());
+                        }
+                        match segment {
+                            BreadcrumbSegment::Path(path) => {
+                                let label = path
+                                    .file_name()
+                                    .map(|n| {
+                                        n.to_string_lossy().into_owned()
+                                    })
+                                    .unwrap_or_else(|| {
+                                        path.display().to_string()
+                                    });
+                                if ui
+                                    .link(
+                                        egui::RichText::new(label)
+                                            .monospace(),
+                                    )
+                                    .clicked()
+                                {
+                                    panel_actions
+                                        .push(Action::JumpTo(path.clone()));
+                                }
+                            }
+                            BreadcrumbSegment::Ellipsis => {
+                                ui.label(egui::RichText::new("…").weak());
+                            }
+                        }
+                    }
+                },
+            );
 
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
@@ -327,7 +428,7 @@ fn status_bar(app: &App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if app.status.is_empty() {
                 ui.weak(
-                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · d 删除 · r 重命名 · a 新建 · . 隐藏 · / 过滤",
+                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · d 删除 · r 重命名 · a 新建 · . 隐藏 · \\ 三栏 · / 过滤",
                 );
             } else {
                 let color = if app.status_error {
@@ -351,12 +452,80 @@ fn status_bar(app: &App, ui: &mut egui::Ui) {
     });
 }
 
-fn preview_panel(app: &App, ui: &mut egui::Ui) {
+fn parent_panel(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let tab = app.active_tab();
+    egui::Panel::left("parent_panel")
+        .resizable(true)
+        .default_size(200.0)
+        .min_size(140.0)
+        .max_size(320.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.weak("父目录");
+                if tab.parent_loading {
+                    ui.spinner();
+                }
+            });
+            ui.separator();
+            if tab.parent_loading && tab.parent_entries.is_empty() {
+                return;
+            }
+            if tab.parent_cwd.is_none() {
+                ui.weak("无上级目录");
+                return;
+            }
+            if tab.parent_entries.is_empty() {
+                ui.weak("空目录");
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(
+                    ui,
+                    ROW_HEIGHT,
+                    tab.parent_entries.len(),
+                    |ui, range| {
+                        for row in range {
+                            let entry = &tab.parent_entries[row];
+                            let is_current = entry.path == tab.cwd;
+                            let width = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(width, ROW_HEIGHT),
+                                Sense::click(),
+                            );
+                            if is_current {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(3),
+                                    Color32::from_rgb(42, 48, 58),
+                                );
+                            }
+                            paint_compact_entry(
+                                ui, rect, &entry.name, entry.kind, is_current,
+                            );
+                            if entry.is_dir() && resp.clicked() {
+                                actions.push(Action::JumpTo(
+                                    entry.path.clone(),
+                                ));
+                            }
+                        }
+                    },
+                );
+        });
+}
+
+fn preview_panel(app: &App, ui: &mut egui::Ui, content_width: f32) {
+    let default_width = (content_width * 0.48).clamp(360.0, 760.0);
+    let max_width = (content_width * 0.70).max(360.0);
     egui::Panel::right("preview_panel")
         .resizable(true)
-        .default_size(430.0)
-        .min_size(200.0)
+        .default_size(default_width)
+        .min_size(240.0)
+        .max_size(max_width)
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.add_space(4.0);
             let Some(entry) = app.selected_entry() else {
                 ui.weak("没有选中项");
@@ -364,6 +533,21 @@ fn preview_panel(app: &App, ui: &mut egui::Ui) {
             };
             ui.horizontal(|ui| {
                 ui.strong(&entry.name);
+                match &app.preview {
+                    Some(Preview::Text { encoding, .. })
+                        if *encoding != "UTF-8" =>
+                    {
+                        ui.weak(format!("[{encoding}]"));
+                    }
+                    Some(Preview::Image {
+                        orig_width,
+                        orig_height,
+                        ..
+                    }) => {
+                        ui.weak(format!("{orig_width} × {orig_height}"));
+                    }
+                    _ => {}
+                }
             });
             ui.separator();
 
@@ -371,10 +555,36 @@ fn preview_panel(app: &App, ui: &mut egui::Ui) {
                 None => {
                     ui.spinner();
                 }
-                Some(Preview::Dir { count }) => {
-                    ui.label(format!("目录 · {count} 项"));
+                Some(Preview::Dir {
+                    total,
+                    entries,
+                    truncated,
+                }) => {
+                    if *truncated && *total >= MAX_DIR_SCAN {
+                        ui.label(format!("目录 · {total}+ 项"));
+                    } else {
+                        ui.label(format!("目录 · {total} 项"));
+                    }
+                    if entries.is_empty() {
+                        ui.weak("空目录");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for item in entries {
+                                    paint_dir_preview_row(ui, item);
+                                }
+                                if *truncated {
+                                    ui.weak(format!(
+                                        "… 仅展示前 {MAX_DIR_PREVIEW_ITEMS} 项"
+                                    ));
+                                }
+                            });
+                    }
                 }
-                Some(Preview::Text { content, language }) => {
+                Some(Preview::Text {
+                    content, language, ..
+                }) => {
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -385,7 +595,7 @@ fn preview_panel(app: &App, ui: &mut egui::Ui) {
                             );
                         });
                 }
-                Some(Preview::Image { texture }) => {
+                Some(Preview::Image { texture, .. }) => {
                     let avail = ui.available_size();
                     let tex_size = texture.resolution_vec2();
                     let scale = (avail.x / tex_size.x)
@@ -414,6 +624,13 @@ fn preview_panel(app: &App, ui: &mut egui::Ui) {
                 }
             }
         });
+}
+
+fn paint_dir_preview_row(ui: &mut egui::Ui, item: &DirPreviewItem) {
+    let width = ui.available_width();
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::hover());
+    paint_compact_entry(ui, rect, &item.name, item.kind, false);
 }
 
 fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -459,12 +676,6 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         egui::CornerRadius::same(3),
                         Color32::from_rgb(38, 79, 120),
                     );
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(
-                        rect,
-                        egui::CornerRadius::same(3),
-                        Color32::from_rgb(32, 32, 38),
-                    );
                 }
                 paint_row(ui, rect, entry, selected);
                 if resp.clicked() {
@@ -487,11 +698,13 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         }
         if let Some(target) = tab.scroll_to {
             actions.push(Action::ClearScrollTo);
-            let top = (out.state.clamped_offset().y / ROW_HEIGHT).floor() as usize;
-            let visible = (view_h / ROW_HEIGHT).ceil() as usize + 1;
-            if target < top || target >= top + visible {
-                let offset =
-                    ((target as f32 * ROW_HEIGHT) - view_h / 2.0).max(0.0);
+            let current_offset = out.state.clamped_offset().y;
+            if let Some(offset) = compute_edge_scroll_offset(
+                current_offset,
+                view_h,
+                ROW_HEIGHT,
+                target,
+            ) {
                 actions.push(Action::SetScrollOffset(Some(offset)));
                 ui.ctx().request_repaint();
             }
@@ -506,26 +719,79 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
+fn marker_for(kind: Kind) -> (&'static str, Color32) {
+    match kind {
+        Kind::Dir => ("▸", Color32::from_rgb(110, 170, 255)),
+        Kind::Link => ("↗", Color32::from_rgb(190, 140, 255)),
+        Kind::File => ("·", Color32::from_rgb(120, 120, 130)),
+    }
+}
+
+fn kind_name_color(kind: Kind) -> Color32 {
+    match kind {
+        Kind::Dir => Color32::from_rgb(110, 170, 255),
+        Kind::Link => Color32::from_rgb(190, 140, 255),
+        Kind::File => Color32::from_rgb(215, 215, 220),
+    }
+}
+
+fn paint_compact_entry(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    name: &str,
+    kind: Kind,
+    highlighted: bool,
+) {
+    let font = FontId::monospace(14.0);
+    let y = rect.center().y;
+    let (marker, marker_color) = marker_for(kind);
+    let name_color = if highlighted {
+        Color32::WHITE
+    } else {
+        kind_name_color(kind)
+    };
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left() + 10.0, y),
+        Align2::LEFT_CENTER,
+        marker,
+        font.clone(),
+        marker_color,
+    );
+    let name_left = rect.left() + 28.0;
+    let name_right = rect.right() - 8.0;
+    let name_width = (name_right - name_left).max(20.0);
+    let mut label = name.to_owned();
+    if kind == Kind::Dir {
+        label.push('/');
+    }
+    let mut job =
+        egui::text::LayoutJob::simple(label, font, name_color, f32::INFINITY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name_width);
+    let galley = painter.layout_job(job);
+    let clip_rect = egui::Rect::from_min_max(
+        egui::pos2(name_left, rect.top()),
+        egui::pos2(name_right, rect.bottom()),
+    );
+    painter.with_clip_rect(clip_rect).galley(
+        egui::pos2(name_left, y - galley.size().y / 2.0),
+        galley,
+        name_color,
+    );
+}
+
 fn paint_row(ui: &egui::Ui, rect: egui::Rect, entry: &fs_util::Entry, selected: bool) {
     let font = FontId::monospace(14.0);
     let meta_font = FontId::monospace(12.0);
     let y = rect.center().y;
 
-    let (marker, marker_color) = match entry.kind {
-        Kind::Dir => ("▸", Color32::from_rgb(110, 170, 255)),
-        Kind::Link => ("↗", Color32::from_rgb(190, 140, 255)),
-        Kind::File => ("·", Color32::from_rgb(120, 120, 130)),
-    };
+    let (marker, marker_color) = marker_for(entry.kind);
     let name_color = if selected {
         Color32::WHITE
     } else if entry.hidden {
         Color32::from_rgb(110, 110, 118)
     } else {
-        match entry.kind {
-            Kind::Dir => Color32::from_rgb(110, 170, 255),
-            Kind::Link => Color32::from_rgb(190, 140, 255),
-            Kind::File => Color32::from_rgb(215, 215, 220),
-        }
+        kind_name_color(entry.kind)
     };
 
     let painter = ui.painter();
@@ -721,5 +987,72 @@ mod tests {
             Some(Path::new("/"))
         );
         assert_eq!(current_volume(&[], Path::new("/")), None);
+    }
+
+    #[test]
+    fn edge_scroll_aligns_above_and_below_and_keeps_inside_rows() {
+        assert_eq!(
+            compute_edge_scroll_offset(50.0, 100.0, 20.0, 0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(0.0, 100.0, 20.0, 7),
+            Some(60.0)
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 3),
+            None
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 2),
+            None
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 7),
+            Some(60.0)
+        );
+    }
+
+    #[test]
+    fn collapse_breadcrumbs_keeps_short_paths_and_folds_long_paths() {
+        let short = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/Users"),
+            PathBuf::from("/Users/me"),
+        ];
+        assert_eq!(
+            collapse_breadcrumbs(&short, 3),
+            vec![
+                BreadcrumbSegment::Path(short[0].clone()),
+                BreadcrumbSegment::Path(short[1].clone()),
+                BreadcrumbSegment::Path(short[2].clone()),
+            ]
+        );
+
+        let long = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/Users"),
+            PathBuf::from("/Users/me"),
+            PathBuf::from("/Users/me/projects"),
+            PathBuf::from("/Users/me/projects/wyazi"),
+        ];
+        assert_eq!(
+            collapse_breadcrumbs(&long, 3),
+            vec![
+                BreadcrumbSegment::Path(long[0].clone()),
+                BreadcrumbSegment::Ellipsis,
+                BreadcrumbSegment::Path(long[3].clone()),
+                BreadcrumbSegment::Path(long[4].clone()),
+            ]
+        );
+        assert_eq!(
+            collapse_breadcrumbs(&long, 2),
+            vec![
+                BreadcrumbSegment::Path(long[0].clone()),
+                BreadcrumbSegment::Ellipsis,
+                BreadcrumbSegment::Path(long[4].clone()),
+            ]
+        );
+        assert!(collapse_breadcrumbs(&[], 3).is_empty());
     }
 }

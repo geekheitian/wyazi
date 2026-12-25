@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dir,
     File,
@@ -129,7 +129,7 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
+pub(crate) fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
     if name.starts_with('.') {
         return true;
     }
