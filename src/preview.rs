@@ -7,6 +7,7 @@ use image::ImageDecoder;
 use crate::archive;
 use crate::fs_util::{self, Entry, Kind};
 use crate::markdown::{MarkdownDoc, parse_markdown};
+use crate::media::{self, MediaMeta};
 use crate::office::{
     self, OfficeDocument, OfficeKind, OfficeSlides, OfficeSpreadsheet,
 };
@@ -24,6 +25,15 @@ pub const PREVIEW_CACHE_CAPACITY: usize = 24;
 pub struct DirPreviewItem {
     pub name: String,
     pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedImage {
+    pub width: usize,
+    pub height: usize,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub enum PreviewData {
@@ -57,6 +67,10 @@ pub enum PreviewData {
         orig_width: u32,
         orig_height: u32,
         rgba: Vec<u8>,
+    },
+    Media {
+        meta: MediaMeta,
+        thumbnail: Option<DecodedImage>,
     },
     Binary {
         size: u64,
@@ -98,6 +112,10 @@ pub enum Preview {
         texture: egui::TextureHandle,
         orig_width: u32,
         orig_height: u32,
+    },
+    Media {
+        meta: MediaMeta,
+        thumbnail: Option<egui::TextureHandle>,
     },
     Binary {
         size: u64,
@@ -166,6 +184,20 @@ impl Preview {
                     orig_width,
                     orig_height,
                 }
+            }
+            PreviewData::Media { meta, thumbnail } => {
+                let thumbnail = thumbnail.map(|image| {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width, image.height],
+                        &image.rgba,
+                    );
+                    ctx.load_texture(
+                        format!("preview-media:{}", path.display()),
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                Preview::Media { meta, thumbnail }
             }
             PreviewData::Binary { size } => Preview::Binary { size },
             PreviewData::TooLarge { size, reason } => {
@@ -315,6 +347,37 @@ pub fn preview_archive_entry(
                     }
                 }
                 Err(err) => PreviewData::Error(format!("图片加载失败: {err}")),
+            },
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
+    if media::is_svg(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            media::MAX_SVG_BYTES,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => load_svg_bytes(&bytes),
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
+    if let Some(kind) = media::detect_media_kind(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            MAX_IMAGE,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => PreviewData::Media {
+                meta: media::inspect_media_bytes(&bytes, &entry.path, kind),
+                thumbnail: None,
             },
             Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
                 size,
@@ -579,7 +642,7 @@ fn load_image(
     finish_decoded_image(decoder)
 }
 
-fn load_image_bytes(
+pub(crate) fn load_image_bytes(
     bytes: &[u8],
 ) -> Result<(usize, usize, u32, u32, Vec<u8>), String> {
     let reader = image::ImageReader::new(Cursor::new(bytes))
@@ -616,6 +679,69 @@ fn finish_decoded_image(
     ))
 }
 
+pub struct SvgPreviewer;
+
+impl Previewer for SvgPreviewer {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
+        if entry.is_dir() || !media::is_svg(&entry.path) {
+            return None;
+        }
+        if entry.size > media::MAX_SVG_BYTES {
+            return Some(PreviewData::TooLarge {
+                size: entry.size,
+                reason: "文件过大",
+            });
+        }
+        let file = match std::fs::File::open(&entry.path) {
+            Ok(file) => file,
+            Err(err) => return Some(PreviewData::Error(err.to_string())),
+        };
+        let mut bytes = Vec::new();
+        if let Err(err) = file
+            .take(media::MAX_SVG_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            return Some(PreviewData::Error(err.to_string()));
+        }
+        if bytes.len() as u64 > media::MAX_SVG_BYTES {
+            return Some(PreviewData::TooLarge {
+                size: entry.size.max(bytes.len() as u64),
+                reason: "文件过大",
+            });
+        }
+        Some(load_svg_bytes(&bytes))
+    }
+}
+
+fn load_svg_bytes(bytes: &[u8]) -> PreviewData {
+    match media::render_svg_bytes(bytes, MAX_IMAGE_DIM) {
+        Ok((width, height, orig_width, orig_height, rgba)) => {
+            PreviewData::Image {
+                width,
+                height,
+                orig_width,
+                orig_height,
+                rgba,
+            }
+        }
+        Err(err) => PreviewData::Error(format!("SVG 渲染失败: {err}")),
+    }
+}
+
+pub struct MediaPreviewer;
+
+impl Previewer for MediaPreviewer {
+    fn preview(&self, entry: &Entry, _show_hidden: bool) -> Option<PreviewData> {
+        if entry.is_dir() {
+            return None;
+        }
+        let kind = media::detect_media_kind(&entry.path)?;
+        let meta = media::inspect_media_file(&entry.path, kind);
+        let thumbnail = media::extract_media_thumbnail(&entry.path, kind);
+        Some(PreviewData::Media { meta, thumbnail })
+    }
+}
+
 pub struct TextPreviewer;
 
 impl Previewer for TextPreviewer {
@@ -643,6 +769,8 @@ impl PreviewPipeline {
             Box::new(DirPreviewer),
             Box::new(ArchivePreviewer),
             Box::new(ImagePreviewer),
+            Box::new(SvgPreviewer),
+            Box::new(MediaPreviewer),
             Box::new(MarkdownPreviewer),
             Box::new(OfficePreviewer),
             Box::new(TextPreviewer),
@@ -1567,6 +1695,104 @@ mod tests {
                 assert_eq!(book.sheets.len(), 2)
             }
             _ => panic!("expected archive xlsx preview"),
+        }
+    }
+
+    #[test]
+    fn pipeline_previews_svg_mp4_and_heic() {
+        let tmp = TempDir::new();
+        let pipeline = PreviewPipeline::default_pipeline();
+
+        let svg_path = tmp.path().join("icon.svg");
+        fs::write(
+            &svg_path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#0000ff"/></svg>"##,
+        )
+        .unwrap();
+        match pipeline.preview(&file_entry(&svg_path), false) {
+            Some(PreviewData::Image {
+                width,
+                height,
+                orig_width,
+                orig_height,
+                rgba,
+            }) => {
+                assert_eq!((width, height), (64, 32));
+                assert_eq!((orig_width, orig_height), (64, 32));
+                assert_eq!(rgba.len(), width * height * 4);
+                assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+            }
+            _ => panic!("expected svg image preview"),
+        }
+
+        let mp4_path = tmp.path().join("clip.mp4");
+        fs::write(&mp4_path, crate::media::test_helpers::mp4_fixture())
+            .unwrap();
+        match pipeline.preview(&file_entry(&mp4_path), false) {
+            Some(PreviewData::Media { meta, .. }) => {
+                assert_eq!(meta.kind_label, "MP4 视频");
+                assert_eq!(meta.width, Some(1920));
+                assert_eq!(meta.height, Some(1080));
+                assert_eq!(meta.duration_secs, Some(83.0));
+                assert_eq!(meta.codec.as_deref(), Some("H.264"));
+            }
+            _ => panic!("expected mp4 media preview"),
+        }
+
+        let heic_path = tmp.path().join("photo.heic");
+        fs::write(&heic_path, crate::media::test_helpers::heic_fixture())
+            .unwrap();
+        match pipeline.preview(&file_entry(&heic_path), false) {
+            Some(PreviewData::Media { meta, thumbnail }) => {
+                assert_eq!(meta.kind_label, "HEIC 图片");
+                assert_eq!(meta.width, Some(4032));
+                assert_eq!(meta.height, Some(3024));
+                let _ = thumbnail;
+            }
+            _ => panic!("expected heic media preview"),
+        }
+    }
+
+    #[test]
+    fn svg_previewer_rejects_oversized_file() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("huge.svg");
+        let mut entry = file_entry(&path);
+        entry.size = media::MAX_SVG_BYTES + 1;
+        match SvgPreviewer.preview(&entry, false) {
+            Some(PreviewData::TooLarge { size, reason }) => {
+                assert_eq!(size, media::MAX_SVG_BYTES + 1);
+                assert_eq!(reason, "文件过大");
+            }
+            _ => panic!("expected too-large svg preview"),
+        }
+    }
+
+    #[test]
+    fn preview_archive_entry_previews_svg_inside_zip() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("images.zip");
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#ff0000"/></svg>"##;
+        crate::archive::test_helpers::write_zip(
+            &zip_path,
+            &[("art/icon.svg", svg.as_slice())],
+        );
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("icon.svg", "art/icon.svg", Kind::File),
+            false,
+        ) {
+            PreviewData::Image {
+                width,
+                height,
+                orig_width,
+                orig_height,
+                ..
+            } => {
+                assert_eq!((width, height), (80, 40));
+                assert_eq!((orig_width, orig_height), (80, 40));
+            }
+            _ => panic!("expected archive svg image preview"),
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::config::ThemeMode;
 use crate::fs_util::{self, Kind};
 use crate::history;
 use crate::markdown::{InlineSpan, MAX_MD_BLOCKS, MarkdownBlock, MarkdownDoc};
+use crate::media;
 use crate::office::{
     DocBlock, MAX_SHEETS, MAX_SHEET_COLS, MAX_SHEET_ROWS, OfficeDocument,
     OfficeSlides, OfficeSpreadsheet,
@@ -102,6 +103,17 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
 
     let mut actions = Vec::new();
     handle_input(app, &ctx, &mut actions);
+    let dropped: Vec<PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect()
+    });
+    if !dropped.is_empty() {
+        actions.push(Action::DropFiles(dropped));
+    }
     dispatch_actions(app, &mut actions, &ctx);
 
     top_bar(app, ui, &mut actions);
@@ -145,6 +157,42 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     dispatch_actions(app, &mut actions, &ctx);
     picker_window(app, &ctx, &mut actions);
     dispatch_actions(app, &mut actions, &ctx);
+    if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        draw_drop_overlay(app, &ctx, &palette, font_size);
+    }
+}
+
+#[allow(deprecated)]
+fn draw_drop_overlay(
+    app: &App,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    font_size: f32,
+) {
+    let message = if app.active_tab().location.is_archive() {
+        "压缩包内为只读模式，无法拖入文件"
+    } else {
+        "松开鼠标以复制到当前目录"
+    };
+    egui::Area::new(egui::Id::new("drop_overlay"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.drop_overlay_bg)
+                .stroke(egui::Stroke::new(2.0, palette.drop_overlay_border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(message)
+                            .size(font_size * 1.2)
+                            .strong()
+                            .color(palette.selected_text),
+                    );
+                });
+        });
 }
 
 fn dispatch_actions(
@@ -321,27 +369,53 @@ fn handle_input(
     }
 
     let page_step = app.page_step;
+    let has_preview_selection = ctx
+        .plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection();
     for event in &events {
-        if let egui::Event::Key {
+        let egui::Event::Key {
             key,
             pressed: true,
             modifiers,
             ..
         } = event
-            && let Some(action) =
-                app.keymap.resolve(*key, *modifiers, page_step)
-        {
-            let is_escape = matches!(action, Action::CloseFilterClear);
-            let had_marks = app.active_tab().visual_anchor.is_some()
-                || !app.active_tab().marked.is_empty();
-            if is_escape && had_marks {
-                actions.push(Action::ClearMarks);
+        else {
+            continue;
+        };
+        if has_preview_selection {
+            if *key == Key::Escape {
+                ctx.plugin::<egui::text_selection::LabelSelectionState>()
+                    .lock()
+                    .clear_selection();
                 continue;
             }
-            actions.push(action);
-            if is_escape {
-                actions.push(Action::ClearStatus);
+            if *key == Key::C
+                && (modifiers.ctrl || modifiers.command)
+                && !modifiers.shift
+                && !modifiers.alt
+            {
+                continue;
             }
+        }
+        let resolved = app.keymap.resolve(*key, *modifiers, page_step);
+        let Some(action) = resolved else {
+            continue;
+        };
+        let is_escape = matches!(action, Action::CloseFilterClear);
+        let had_marks = app.active_tab().visual_anchor.is_some()
+            || !app.active_tab().marked.is_empty();
+        if is_escape && had_marks {
+            actions.push(Action::ClearMarks);
+            continue;
+        }
+        if is_escape && app.active_size_calc.is_some() {
+            actions.push(Action::CancelSizeCalc);
+            continue;
+        }
+        actions.push(action);
+        if is_escape {
+            actions.push(Action::ClearStatus);
         }
     }
 }
@@ -734,6 +808,17 @@ fn status_bar(
                     actions.push(Action::CancelFileOp);
                 }
             }
+            if let Some(calc) = &app.active_size_calc {
+                ui.spinner();
+                ui.label(format!(
+                    "计算大小中… {}（{} 项）",
+                    fs_util::human_size(calc.bytes),
+                    calc.files + calc.dirs
+                ));
+                if ui.small_button("取消").clicked() {
+                    actions.push(Action::CancelSizeCalc);
+                }
+            }
         });
     });
 }
@@ -902,19 +987,33 @@ fn preview_panel(
                             deck.total_slides
                         ));
                     }
+                    Some(Preview::Media { meta, .. }) => {
+                        ui.weak(format!("[{}]", meta.kind_label));
+                    }
                     _ => {}
                 }
-                if matches!(app.preview, Some(Preview::Markdown { .. })) {
+                if matches!(
+                    app.preview,
+                    Some(Preview::Text { .. } | Preview::Markdown { .. })
+                ) {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            let label = if app.markdown_source_mode {
-                                "渲染 (m)"
-                            } else {
-                                "源码 (m)"
-                            };
-                            if ui.small_button(label).clicked() {
-                                actions.push(Action::ToggleMarkdownSource);
+                            if ui.small_button("复制").clicked() {
+                                actions.push(Action::CopyPreviewText);
+                            }
+                            if matches!(
+                                app.preview,
+                                Some(Preview::Markdown { .. })
+                            ) {
+                                let label = if app.markdown_source_mode {
+                                    "渲染 (m)"
+                                } else {
+                                    "源码 (m)"
+                                };
+                                if ui.small_button(label).clicked() {
+                                    actions.push(Action::ToggleMarkdownSource);
+                                }
                             }
                         },
                     );
@@ -1044,6 +1143,71 @@ fn preview_panel(
                         texture.id(),
                         shown,
                     )));
+                }
+                Some(Preview::Media { meta, thumbnail }) => {
+                    let mut parts = Vec::new();
+                    if let (Some(width), Some(height)) =
+                        (meta.width, meta.height)
+                    {
+                        parts.push(format!("{width} × {height}"));
+                    }
+                    if let Some(duration) = meta.duration_secs {
+                        parts.push(media::format_duration(duration));
+                    }
+                    if let Some(codec) = &meta.codec {
+                        parts.push(codec.clone());
+                    }
+                    parts.push(fs_util::human_size(meta.file_size));
+                    ui.label(parts.join(" · "));
+                    if let Some(texture) = thumbnail {
+                        let avail = ui.available_size();
+                        let tex_size = texture.resolution_vec2();
+                        let scale = (avail.x / tex_size.x)
+                            .min(avail.y / tex_size.y)
+                            .clamp(0.05, 1.0);
+                        let shown = tex_size * scale;
+                        ui.add(egui::Image::new(
+                            egui::load::SizedTexture::new(
+                                texture.id(),
+                                shown,
+                            ),
+                        ));
+                    } else {
+                        egui::Frame::new()
+                            .fill(palette.card_bg)
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                palette.table_border,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.strong(meta.kind_label);
+                                if let (Some(width), Some(height)) =
+                                    (meta.width, meta.height)
+                                {
+                                    ui.label(format!(
+                                        "分辨率: {width} × {height}"
+                                    ));
+                                }
+                                if let Some(duration) = meta.duration_secs {
+                                    ui.label(format!(
+                                        "时长: {}",
+                                        media::format_duration(duration)
+                                    ));
+                                }
+                                if let Some(codec) = &meta.codec {
+                                    ui.label(format!("编码: {codec}"));
+                                }
+                                ui.label(format!(
+                                    "大小: {}",
+                                    fs_util::human_size(meta.file_size)
+                                ));
+                                ui.add_space(4.0);
+                                ui.weak("按 l 使用系统默认应用打开");
+                            });
+                    }
                 }
                 Some(Preview::Binary { size }) => {
                     ui.label(format!(
@@ -1216,7 +1380,8 @@ fn render_inline_spans(
     if job.text.is_empty() {
         return ui.label("");
     }
-    let response = ui.add(egui::Label::new(job).wrap());
+    let response =
+        ui.add(egui::Label::new(job).wrap().selectable(true));
     if link_urls.is_empty() {
         response
     } else {
@@ -1255,10 +1420,13 @@ fn render_markdown_table(
                             .fill(palette.table_header_bg)
                             .inner_margin(egui::Margin::symmetric(6, 3))
                             .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(text)
-                                        .size(font_size)
-                                        .strong(),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .size(font_size)
+                                            .strong(),
+                                    )
+                                    .selectable(true),
                                 );
                             });
                     }
@@ -1269,8 +1437,12 @@ fn render_markdown_table(
                                 .get(column)
                                 .map(String::as_str)
                                 .unwrap_or_default();
-                            ui.label(
-                                egui::RichText::new(text).size(font_size),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text)
+                                        .size(font_size),
+                                )
+                                .selectable(true),
                             );
                         }
                         ui.end_row();
@@ -1443,16 +1615,24 @@ fn render_office_table(
                                                 egui::Margin::symmetric(6, 3),
                                             )
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(text)
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            text,
+                                                        )
                                                         .size(font_size)
                                                         .strong(),
+                                                    )
+                                                    .selectable(true),
                                                 );
                                             });
                                     } else {
-                                        ui.label(
-                                            egui::RichText::new(text)
-                                                .size(font_size),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(text)
+                                                    .size(font_size),
+                                            )
+                                            .selectable(true),
                                         );
                                     }
                                 }
@@ -1481,11 +1661,14 @@ fn render_document_ui(
                 match block {
                     DocBlock::Heading { level, text } => {
                         let size = markdown_heading_size(*level, font_size);
-                        ui.label(
-                            egui::RichText::new(text)
-                                .size(size)
-                                .color(palette.md_heading_color)
-                                .strong(),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .size(size)
+                                    .color(palette.md_heading_color)
+                                    .strong(),
+                            )
+                            .selectable(true),
                         );
                         if *level <= 2 {
                             ui.separator();
@@ -1498,7 +1681,8 @@ fn render_document_ui(
                             egui::Label::new(
                                 egui::RichText::new(text).size(font_size),
                             )
-                            .wrap(),
+                            .wrap()
+                            .selectable(true),
                         );
                         ui.add_space(4.0);
                     }
@@ -1574,7 +1758,7 @@ fn render_spreadsheet_ui(
     if book.truncated_sheets {
         summary.push_str(&format!(" · 仅展示前 {MAX_SHEETS} 个工作表"));
     }
-    ui.label(summary);
+    ui.add(egui::Label::new(summary).selectable(true));
     if sheet.rows.is_empty() {
         ui.weak("空工作表");
     } else {
@@ -1624,8 +1808,12 @@ fn render_spreadsheet_ui(
                                     .get(column)
                                     .map(String::as_str)
                                     .unwrap_or_default();
-                                ui.label(
-                                    egui::RichText::new(text).size(font_size),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .size(font_size),
+                                    )
+                                    .selectable(true),
                                 );
                             }
                             ui.end_row();
@@ -1666,7 +1854,8 @@ fn render_slides_ui(
                                     egui::RichText::new(line)
                                         .size(font_size),
                                 )
-                                .wrap(),
+                                .wrap()
+                                .selectable(true),
                             );
                         }
                     });
@@ -1828,6 +2017,10 @@ fn file_list(
                     {
                         ui.close();
                         actions.push(Action::Paste);
+                    }
+                    if ui.button("计算大小 (i)").clicked() {
+                        ui.close();
+                        actions.push(Action::CalcSize);
                     }
                     if ui
                         .add_enabled(

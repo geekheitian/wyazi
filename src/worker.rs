@@ -178,9 +178,155 @@ fn preview_worker_loop(
     }
 }
 
+pub struct SizeRequest {
+    pub req_id: u64,
+    pub paths: Vec<PathBuf>,
+    pub cancel: Arc<AtomicBool>,
+    pub ctx: Option<egui::Context>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeEvent {
+    Progress {
+        req_id: u64,
+        bytes: u64,
+        files: usize,
+        dirs: usize,
+    },
+    Finished {
+        req_id: u64,
+        bytes: u64,
+        files: usize,
+        dirs: usize,
+        errors: usize,
+        cancelled: bool,
+    },
+}
+
+pub struct SizeWorker {
+    tx: Sender<SizeRequest>,
+    rx: Receiver<SizeEvent>,
+}
+
+impl SizeWorker {
+    pub fn spawn() -> Self {
+        let (tx_req, rx_req) = mpsc::channel();
+        let (tx_event, rx_event) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("wyazi-size-worker".to_owned())
+            .spawn(move || size_worker_loop(rx_req, tx_event))
+            .expect("failed to spawn size worker");
+        Self {
+            tx: tx_req,
+            rx: rx_event,
+        }
+    }
+
+    pub fn submit(&self, request: SizeRequest) {
+        let _ = self.tx.send(request);
+    }
+
+    pub fn try_recv(&self) -> Result<SizeEvent, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+fn size_worker_loop(rx: Receiver<SizeRequest>, tx: Sender<SizeEvent>) {
+    while let Ok(mut request) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            request = newer;
+        }
+        let outcome = walk_sizes(&request, &tx);
+        let event = SizeEvent::Finished {
+            req_id: request.req_id,
+            bytes: outcome.bytes,
+            files: outcome.files,
+            dirs: outcome.dirs,
+            errors: outcome.errors,
+            cancelled: outcome.cancelled,
+        };
+        if tx.send(event).is_err() {
+            break;
+        }
+        if let Some(ctx) = &request.ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+struct SizeOutcome {
+    bytes: u64,
+    files: usize,
+    dirs: usize,
+    errors: usize,
+    cancelled: bool,
+}
+
+fn walk_sizes(request: &SizeRequest, tx: &Sender<SizeEvent>) -> SizeOutcome {
+    let mut outcome = SizeOutcome {
+        bytes: 0,
+        files: 0,
+        dirs: 0,
+        errors: 0,
+        cancelled: false,
+    };
+    let mut stack: Vec<PathBuf> = request.paths.iter().rev().cloned().collect();
+    let mut items = 0usize;
+    while let Some(path) = stack.pop() {
+        if items.is_multiple_of(64) && request.cancel.load(Ordering::Relaxed) {
+            outcome.cancelled = true;
+            break;
+        }
+        items += 1;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                outcome.errors += 1;
+                continue;
+            }
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || meta.is_file() {
+            outcome.bytes = outcome.bytes.saturating_add(meta.len());
+            outcome.files += 1;
+        } else if file_type.is_dir() {
+            outcome.dirs += 1;
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => stack.push(entry.path()),
+                            Err(_) => outcome.errors += 1,
+                        }
+                    }
+                }
+                Err(_) => outcome.errors += 1,
+            }
+        } else {
+            outcome.files += 1;
+        }
+        if items.is_multiple_of(256) {
+            let _ = tx.send(SizeEvent::Progress {
+                req_id: request.req_id,
+                bytes: outcome.bytes,
+                files: outcome.files,
+                dirs: outcome.dirs,
+            });
+            if let Some(ctx) = &request.ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+    outcome
+}
+
 #[derive(Clone, Debug)]
 pub enum FileOpKind {
-    Copy { srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    Copy {
+        srcs: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        clear_yank: bool,
+    },
     Move { srcs: Vec<PathBuf>, dest_dir: PathBuf },
     Trash { paths: Vec<PathBuf> },
     UndoMove { pairs: Vec<(PathBuf, PathBuf)> },
@@ -297,16 +443,22 @@ fn file_op_worker_loop(rx: Receiver<FileOpRequest>, tx: Sender<FileOpEvent>) {
         };
         let (completed, skipped, cancelled, errors, clear_yank, moved_pairs) =
             match &request.kind {
-                FileOpKind::Copy { srcs, dest_dir } => process_transfer(
+                FileOpKind::Copy {
+                    srcs,
+                    dest_dir,
+                    clear_yank,
+                } => process_transfer(
                     srcs,
                     dest_dir,
                     false,
+                    *clear_yank,
                     &request.cancel,
                     &progress,
                 ),
                 FileOpKind::Move { srcs, dest_dir } => process_transfer(
                     srcs,
                     dest_dir,
+                    true,
                     true,
                     &request.cancel,
                     &progress,
@@ -361,6 +513,7 @@ fn process_transfer(
     srcs: &[PathBuf],
     dest_dir: &Path,
     cut: bool,
+    clear_yank: bool,
     cancel: &AtomicBool,
     progress: &OpProgress<'_>,
 ) -> OpOutcome {
@@ -424,7 +577,7 @@ fn process_transfer(
             Err(err) => errors.push(format!("{}: {err}", src.display())),
         }
     }
-    (completed, skipped, cancelled, errors, true, moved_pairs)
+    (completed, skipped, cancelled, errors, clear_yank, moved_pairs)
 }
 
 fn process_trash(
@@ -561,7 +714,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -715,6 +868,7 @@ mod tests {
             kind: FileOpKind::Copy {
                 srcs,
                 dest_dir: dst_dir.clone(),
+                clear_yank: true,
             },
             cancel: cancel.clone(),
             ctx: None,
@@ -778,6 +932,7 @@ mod tests {
             kind: FileOpKind::Copy {
                 srcs: vec![src],
                 dest_dir: dst_dir.clone(),
+                clear_yank: true,
             },
             cancel,
             ctx: None,
@@ -846,5 +1001,120 @@ mod tests {
             _ => panic!("expected fresh text preview"),
         }
         assert_eq!(app.preview_cache.len(), 1);
+    }
+
+    #[test]
+    fn size_worker_sums_nested_files_and_dirs() {
+        let tmp = TempDir::new();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("top.bin"), vec![b'a'; 5]).unwrap();
+        fs::write(root.join("a.bin"), vec![b'b'; 10]).unwrap();
+        fs::write(sub.join("b.bin"), vec![b'c'; 20]).unwrap();
+        let worker = SizeWorker::spawn();
+        worker.submit(SizeRequest {
+            req_id: 11,
+            paths: vec![root],
+            cancel: Arc::new(AtomicBool::new(false)),
+            ctx: None,
+        });
+        let event = wait_for_size_finished(&worker);
+        match event {
+            SizeEvent::Finished {
+                req_id,
+                bytes,
+                files,
+                dirs,
+                errors,
+                cancelled,
+            } => {
+                assert_eq!(req_id, 11);
+                assert_eq!(bytes, 35);
+                assert_eq!(files, 3);
+                assert_eq!(dirs, 2);
+                assert_eq!(errors, 0);
+                assert!(!cancelled);
+            }
+            SizeEvent::Progress { .. } => panic!("expected finished event"),
+        }
+    }
+
+    fn wait_for_size_finished(worker: &SizeWorker) -> SizeEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match worker
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("size worker should respond")
+            {
+                event @ SizeEvent::Finished { .. } => return event,
+                SizeEvent::Progress { .. } => {
+                    assert!(Instant::now() < deadline, "size walk timed out");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_worker_does_not_follow_directory_symlink_cycles() {
+        let tmp = TempDir::new();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("a.bin"), vec![b'a'; 12]).unwrap();
+        std::os::unix::fs::symlink(&root, sub.join("loop")).unwrap();
+        let worker = SizeWorker::spawn();
+        worker.submit(SizeRequest {
+            req_id: 12,
+            paths: vec![root],
+            cancel: Arc::new(AtomicBool::new(false)),
+            ctx: None,
+        });
+        match wait_for_size_finished(&worker) {
+            SizeEvent::Finished {
+                bytes,
+                files,
+                dirs,
+                cancelled,
+                ..
+            } => {
+                assert_eq!(dirs, 2);
+                assert_eq!(files, 2);
+                assert!(bytes >= 12);
+                assert!(!cancelled);
+            }
+            SizeEvent::Progress { .. } => panic!("expected finished event"),
+        }
+    }
+
+    #[test]
+    fn size_worker_honours_cancel_flag() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("a.bin");
+        fs::write(&path, vec![b'a'; 16]).unwrap();
+        let worker = SizeWorker::spawn();
+        worker.submit(SizeRequest {
+            req_id: 13,
+            paths: vec![path],
+            cancel: Arc::new(AtomicBool::new(true)),
+            ctx: None,
+        });
+        match wait_for_size_finished(&worker) {
+            SizeEvent::Finished {
+                cancelled,
+                bytes,
+                files,
+                dirs,
+                ..
+            } => {
+                assert!(cancelled);
+                assert_eq!(bytes, 0);
+                assert_eq!(files, 0);
+                assert_eq!(dirs, 0);
+            }
+            SizeEvent::Progress { .. } => panic!("expected finished event"),
+        }
     }
 }

@@ -68,4 +68,8 @@ pub enum Action {
     ClearPickerScroll,
     ToggleMarkdownSource,
     SelectPreviewSheet(usize),
+    DropFiles(Vec<PathBuf>),
+    CalcSize,
+    CancelSizeCalc,
+    CopyPreviewText,
 }

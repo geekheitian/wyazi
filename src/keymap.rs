@@ -220,6 +220,7 @@ impl Keymap {
             Key::B if plain && modifiers.shift => Some(Action::ToggleBookmark),
             Key::Z if unmodified => Some(Action::OpenHistory),
             Key::M if unmodified => Some(Action::ToggleMarkdownSource),
+            Key::I if unmodified => Some(Action::CalcSize),
             _ => None,
         }
     }
@@ -269,6 +270,7 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "toggle_bookmark" => Action::ToggleBookmark,
         "open_history" => Action::OpenHistory,
         "toggle_markdown_source" => Action::ToggleMarkdownSource,
+        "calc_size" => Action::CalcSize,
         _ => return None,
     })
 }
@@ -312,6 +314,7 @@ pub fn action_name(action: &Action) -> Option<&'static str> {
         Action::ToggleBookmark => "toggle_bookmark",
         Action::OpenHistory => "open_history",
         Action::ToggleMarkdownSource => "toggle_markdown_source",
+        Action::CalcSize => "calc_size",
         _ => return None,
     })
 }
@@ -779,5 +782,28 @@ mod tests {
             action_name(&Action::ToggleMarkdownSource),
             Some("toggle_markdown_source")
         );
+    }
+
+    #[test]
+    fn calc_size_default_i_and_config_override() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::I, Modifiers::NONE, 5),
+            Some(Action::CalcSize)
+        );
+        assert_eq!(map.resolve(Key::I, Modifiers::SHIFT, 5), None);
+        assert_eq!(map.resolve(Key::I, Modifiers::CTRL, 5), None);
+        assert_eq!(map.resolve(Key::I, Modifiers::ALT, 5), None);
+        assert_eq!(action_from_name("calc_size"), Some(Action::CalcSize));
+        assert_eq!(action_name(&Action::CalcSize), Some("calc_size"));
+
+        let mut keys = BTreeMap::new();
+        keys.insert("calc_size".to_owned(), "q".to_owned());
+        let mut map = Keymap::with_keys(&keys);
+        assert_eq!(
+            map.resolve(Key::Q, Modifiers::NONE, 5),
+            Some(Action::CalcSize)
+        );
+        assert_eq!(map.resolve(Key::I, Modifiers::NONE, 5), None);
     }
 }

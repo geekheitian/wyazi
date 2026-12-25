@@ -27,6 +27,8 @@ pub struct ThemePalette {
     pub table_header_bg: Color32,
     pub table_border: Color32,
     pub card_bg: Color32,
+    pub drop_overlay_bg: Color32,
+    pub drop_overlay_border: Color32,
 }
 
 impl ThemePalette {
@@ -61,6 +63,8 @@ impl ThemePalette {
             table_header_bg: Color32::from_rgb(48, 56, 68),
             table_border: Color32::from_rgb(72, 80, 92),
             card_bg: Color32::from_rgb(40, 44, 52),
+            drop_overlay_bg: Color32::from_rgba_unmultiplied(24, 38, 58, 228),
+            drop_overlay_border: Color32::from_rgb(110, 170, 255),
         }
     }
 
@@ -88,6 +92,8 @@ impl ThemePalette {
             table_header_bg: Color32::from_rgb(232, 238, 246),
             table_border: Color32::from_rgb(200, 208, 220),
             card_bg: Color32::from_rgb(245, 247, 250),
+            drop_overlay_bg: Color32::from_rgba_unmultiplied(232, 241, 252, 236),
+            drop_overlay_border: Color32::from_rgb(25, 95, 180),
         }
     }
 

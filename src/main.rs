@@ -9,6 +9,7 @@ mod fs_util;
 mod history;
 mod keymap;
 mod markdown;
+mod media;
 mod office;
 mod preview;
 mod sys_clipboard;

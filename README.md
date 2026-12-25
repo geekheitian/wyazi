@@ -21,6 +21,19 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 - Markdown preview: rendered view (headings, inline styles, lists/task lists,
   quotes, code blocks, tables) with instant `m` toggle to raw source, including
   UTF-8/GBK/UTF-16 Markdown files and Markdown inside archives
+- SVG vector preview (pure-Rust `resvg`), plus HEIC/HEIF image and MP4/MOV/M4V
+  video preview with container metadata (resolution, duration, codec) and
+  native OS thumbnails where available (graceful metadata-only fallback);
+  SVG previews also work inside archives
+- Selectable preview text: drag-select and `Ctrl/Cmd+c` copies selected text
+  from code, Markdown, DOCX, PPTX, and XLSX previews without overwriting the
+  file clipboard, plus a one-click copy button in the preview header
+- External drag-and-drop in: drop files or folders from Finder/Explorer onto
+  the window to asynchronously copy them into the current directory (never
+  overwrites, read-only guard inside archives, preserves the yank buffer)
+- Async directory and multi-selection size calculation (`i`, `du` style):
+  background walk with live progress in the status bar, cancel button, and
+  symlink-cycle protection
 - Lightweight pure-Rust Office preview: `.docx` headings/paragraphs/tables,
   `.xlsx`/`.xls`/`.ods` sheet tabs with a bounded tabular grid, and `.pptx`
   slides with ordered text extraction; also works for Office files inside
@@ -78,6 +91,7 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `b` / `B` | open bookmarks / toggle bookmark for current directory |
 | `z` | directory history quick jump |
 | `m` | toggle Markdown rendered / source preview |
+| `i` | calculate total size of selected / marked items (`du`) |
 
 Mouse: click to select, double-click to open, right-click for the built-in
 context menu.
@@ -108,6 +122,7 @@ paste = "p"
 undo = "u"
 extract_archive = "e"
 toggle_markdown_source = "m"
+calc_size = "i"
 ```
 
 Key values support single keys such as `j`, `G`, `Space`, `\` and modifier
@@ -181,4 +196,4 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Native drag and drop, PDF preview, and multimedia previews (v0.4 roadmap)
+- Native drag-out, PDF preview (v0.4 roadmap)

@@ -26,7 +26,7 @@ use crate::vfs::{self, VfsLocation};
 use crate::worker::{
     DirRequest, DirResponse, DirTarget, DirWorker, FileOpEvent, FileOpKind,
     FileOpRequest, FileOpWorker, PreviewRequest, PreviewResponse,
-    PreviewWorker,
+    PreviewWorker, SizeEvent, SizeRequest, SizeWorker,
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -62,6 +62,14 @@ pub struct ActiveFileOp {
     pub current_name: String,
     pub cancel: Arc<AtomicBool>,
     pub cancelling: bool,
+}
+
+pub struct ActiveSizeCalc {
+    pub req_id: u64,
+    pub bytes: u64,
+    pub files: usize,
+    pub dirs: usize,
+    pub cancel: Arc<AtomicBool>,
 }
 
 pub struct PendingPreview {
@@ -148,12 +156,15 @@ pub struct App {
     pub page_step: isize,
     pub ctx: Option<egui::Context>,
     pub active_file_op: Option<ActiveFileOp>,
+    pub active_size_calc: Option<ActiveSizeCalc>,
     next_dir_req_id: u64,
     next_task_id: u64,
+    next_size_req_id: u64,
     active_file_op_paths: Vec<PathBuf>,
     dir_worker: DirWorker,
     preview_worker: PreviewWorker,
     file_op_worker: FileOpWorker,
+    size_worker: SizeWorker,
     _watcher: Option<RecommendedWatcher>,
     watched_dir: Option<PathBuf>,
     watch_rx: Option<Receiver<notify::Result<Event>>>,
@@ -269,14 +280,17 @@ impl App {
             page_step: 5,
             ctx: None,
             active_file_op: None,
+            active_size_calc: None,
             next_dir_req_id: 0,
             next_task_id: 0,
+            next_size_req_id: 0,
             active_file_op_paths: Vec::new(),
             dir_worker: DirWorker::spawn(),
             preview_worker: PreviewWorker::spawn(Arc::new(
                 PreviewPipeline::default_pipeline(),
             )),
             file_op_worker: FileOpWorker::spawn(),
+            size_worker: SizeWorker::spawn(),
             _watcher: None,
             watched_dir: None,
             watch_rx: None,
@@ -695,6 +709,9 @@ impl App {
         while let Ok(event) = self.file_op_worker.try_recv() {
             self.handle_file_op_event(event);
         }
+        while let Ok(event) = self.size_worker.try_recv() {
+            self.handle_size_event(event);
+        }
         self.poll_watcher(Some(ctx));
     }
 
@@ -1103,6 +1120,7 @@ impl App {
                 FileOpKind::Copy {
                     srcs: srcs.clone(),
                     dest_dir: cwd,
+                    clear_yank: true,
                 },
                 srcs,
             );
@@ -1118,6 +1136,7 @@ impl App {
                 FileOpKind::Copy {
                     srcs: srcs.clone(),
                     dest_dir: cwd,
+                    clear_yank: true,
                 },
                 srcs,
             );
@@ -1128,6 +1147,150 @@ impl App {
         } else {
             self.set_status("剪贴板为空");
         }
+    }
+
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>) {
+        let mut unique = Vec::new();
+        for path in paths {
+            if unique.contains(&path) {
+                continue;
+            }
+            if std::fs::symlink_metadata(&path).is_ok() {
+                unique.push(path);
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，无法拖入文件");
+            return;
+        }
+        if self.active_file_op.is_some() {
+            self.set_status("已有文件任务正在进行中，请等待或取消");
+            return;
+        }
+        let cwd = self.active_tab().cwd.clone();
+        let srcs: Vec<PathBuf> = unique
+            .into_iter()
+            .filter(|path| !is_in_directory(path, &cwd))
+            .collect();
+        if srcs.is_empty() {
+            self.set_status("文件已在当前目录");
+            return;
+        }
+        self.submit_file_op(
+            FileOpKind::Copy {
+                srcs,
+                dest_dir: cwd,
+                clear_yank: false,
+            },
+            Vec::new(),
+        );
+    }
+
+    pub fn calc_size(&mut self) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内暂不支持目录大小统计");
+            return;
+        }
+        let targets = self.operation_targets();
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(calc) = self.active_size_calc.take() {
+            calc.cancel.store(true, Ordering::Relaxed);
+        }
+        self.next_size_req_id = self.next_size_req_id.wrapping_add(1);
+        let req_id = self.next_size_req_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_size_calc = Some(ActiveSizeCalc {
+            req_id,
+            bytes: 0,
+            files: 0,
+            dirs: 0,
+            cancel: cancel.clone(),
+        });
+        self.size_worker.submit(SizeRequest {
+            req_id,
+            paths: targets,
+            cancel,
+            ctx: self.ctx.clone(),
+        });
+    }
+
+    pub fn cancel_size_calc(&mut self) {
+        if let Some(calc) = self.active_size_calc.take() {
+            calc.cancel.store(true, Ordering::Relaxed);
+        }
+        self.set_status("已取消大小计算");
+    }
+
+    fn handle_size_event(&mut self, event: SizeEvent) {
+        match event {
+            SizeEvent::Progress {
+                req_id,
+                bytes,
+                files,
+                dirs,
+            } => {
+                if let Some(calc) = self.active_size_calc.as_mut()
+                    && calc.req_id == req_id
+                {
+                    calc.bytes = bytes;
+                    calc.files = files;
+                    calc.dirs = dirs;
+                }
+            }
+            SizeEvent::Finished {
+                req_id,
+                bytes,
+                files,
+                dirs,
+                errors,
+                cancelled,
+            } => {
+                let matches_active = self
+                    .active_size_calc
+                    .as_ref()
+                    .is_some_and(|calc| calc.req_id == req_id);
+                if !matches_active {
+                    return;
+                }
+                self.active_size_calc = None;
+                if cancelled {
+                    self.set_status("已取消大小计算");
+                    return;
+                }
+                let mut message = format!(
+                    "总大小: {}（{} 个文件，{} 个目录）",
+                    fs_util::human_size(bytes),
+                    files,
+                    dirs
+                );
+                if errors > 0 {
+                    message.push_str(&format!(
+                        "，跳过 {errors} 个无法访问项"
+                    ));
+                }
+                self.set_status(message);
+            }
+        }
+    }
+
+    pub fn copy_preview_text(&mut self) {
+        let text = match &self.preview {
+            Some(Preview::Text { content, .. }) => Some(content.clone()),
+            Some(Preview::Markdown { raw, .. }) => Some(raw.clone()),
+            _ => None,
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if let Some(ctx) = &self.ctx {
+            ctx.copy_text(text);
+        }
+        self.set_status("已复制预览内容");
     }
 
     pub fn undo(&mut self) {
@@ -1730,7 +1893,24 @@ impl App {
             Action::SelectPreviewSheet(index) => {
                 self.preview_sheet = index;
             }
+            Action::DropFiles(paths) => self.drop_files(paths),
+            Action::CalcSize => self.calc_size(),
+            Action::CancelSizeCalc => self.cancel_size_calc(),
+            Action::CopyPreviewText => self.copy_preview_text(),
         }
+    }
+}
+
+fn is_in_directory(path: &Path, cwd: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent == cwd {
+        return true;
+    }
+    match (std::fs::canonicalize(parent), std::fs::canonicalize(cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -3291,5 +3471,105 @@ mod tests {
         select_entry_named(&mut app, "b.xlsx");
         wait_for_preview(&mut app, &ctx);
         assert_eq!(app.preview_sheet, 0);
+    }
+
+    fn wait_for_size_calc(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok(event) = app.size_worker.try_recv() {
+                app.handle_size_event(event);
+            }
+            if app.active_size_calc.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "size calculation timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn drop_files_copies_external_files_and_preserves_yank() {
+        let tmp = TempDir::new();
+        let ext = tmp.path().join("ext");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&ext).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let dropped = ext.join("dropped.txt");
+        fs::write(&dropped, b"D").unwrap();
+        let kept = tmp.path().join("kept.txt");
+        fs::write(&kept, b"K").unwrap();
+        let mut app = App::with_cwd(dest.clone());
+        app.yank = Some(Yank {
+            paths: vec![kept.clone()],
+            cut: false,
+        });
+        app.drop_files(vec![dropped.clone(), dropped]);
+        assert!(app.active_file_op.is_some());
+        wait_for_file_op(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(
+            fs::read_to_string(dest.join("dropped.txt")).unwrap(),
+            "D"
+        );
+        let yank = app.yank.as_ref().expect("yank should be preserved");
+        assert_eq!(yank.paths, vec![kept]);
+        assert!(!yank.cut);
+    }
+
+    #[test]
+    fn drop_files_rejects_drops_inside_archive() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        write_zip(&zip_path, &[("a.txt", b"A")]);
+        let external = tmp.path().join("outside.txt");
+        fs::write(&external, b"O").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "bundle.zip");
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        app.drop_files(vec![external]);
+        assert!(app.active_file_op.is_none());
+        assert!(!app.status_error);
+        assert_eq!(app.status, "压缩包内为只读模式，无法拖入文件");
+    }
+
+    #[test]
+    fn drop_files_skips_same_directory_drops() {
+        let tmp = TempDir::new();
+        let inside = tmp.path().join("inside.txt");
+        fs::write(&inside, b"I").unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.drop_files(vec![inside, tmp.path().join("missing.txt")]);
+        assert!(app.active_file_op.is_none());
+        assert!(!app.status_error);
+        assert_eq!(app.status, "文件已在当前目录");
+    }
+
+    #[test]
+    fn calc_size_key_reports_total_for_selected_directory() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("folder");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.bin"), vec![b'a'; 10]).unwrap();
+        fs::write(dir.join("sub/b.bin"), vec![b'b'; 20]).unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        select_entry_named(&mut app, "folder");
+        app.handle_key(egui::Key::I, egui::Modifiers::NONE);
+        assert!(app.active_size_calc.is_some());
+        wait_for_size_calc(&mut app);
+        assert!(!app.status_error);
+        assert_eq!(app.status, "总大小: 30 B（2 个文件，2 个目录）");
+    }
+
+    #[test]
+    fn cancel_size_calc_sets_cancel_flag_and_status() {
+        let (_tmp, mut app) = app_with_files(2);
+        app.handle_key(egui::Key::I, egui::Modifiers::NONE);
+        let calc = app.active_size_calc.as_ref().expect("calc started");
+        let cancel = calc.cancel.clone();
+        app.dispatch(Action::CancelSizeCalc);
+        assert!(app.active_size_calc.is_none());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(app.status, "已取消大小计算");
     }
 }
