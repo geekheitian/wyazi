@@ -108,6 +108,9 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Tabs, bookmarks, trash view
+- Tabs, bookmarks, and directory history quick jump (fuzzy search over recent dirs)
+- Themes and `wyazi.toml` config file
+- System file clipboard interop (Finder / Explorer)
+- Lightweight undo for rename and move operations
 - Archive browsing (zip/tar)
-- Themes and config file
+- Markdown rendering and lightweight Office preview (docx/xlsx/pptx)
