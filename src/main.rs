@@ -11,6 +11,7 @@ mod keymap;
 mod markdown;
 mod media;
 mod office;
+mod pdf;
 mod preview;
 mod sys_clipboard;
 mod tab;
@@ -46,7 +47,7 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
     // egui's bundled fonts have no CJK glyphs; borrow a system CJK font.
-    for path in cjk_font_candidates() {
+    for path in fs_util::cjk_font_candidates() {
         if let Ok(bytes) = std::fs::read(&path) {
             fonts
                 .font_data
@@ -58,50 +59,6 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-}
-
-#[cfg(windows)]
-fn cjk_font_candidates() -> Vec<std::path::PathBuf> {
-    let fonts_dir = std::env::var_os("WINDIR")
-        .map(|dir| std::path::PathBuf::from(dir).join("Fonts"))
-        .unwrap_or_else(|| std::path::PathBuf::from("C:/Windows/Fonts"));
-    ["Deng.ttf", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
-        .iter()
-        .map(|name| fonts_dir.join(name))
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn cjk_font_candidates() -> Vec<std::path::PathBuf> {
-    [
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/System/Library/Fonts/Supplemental/Songti.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-    ]
-    .iter()
-    .map(std::path::PathBuf::from)
-    .collect()
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn cjk_font_candidates() -> Vec<std::path::PathBuf> {
-    [
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
-    ]
-    .iter()
-    .map(std::path::PathBuf::from)
-    .collect()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn cjk_font_candidates() -> Vec<std::path::PathBuf> {
-    Vec::new()
 }
 
 fn setup_style(ctx: &egui::Context) {

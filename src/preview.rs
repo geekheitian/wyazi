@@ -11,6 +11,7 @@ use crate::media::{self, MediaMeta};
 use crate::office::{
     self, OfficeDocument, OfficeKind, OfficeSlides, OfficeSpreadsheet,
 };
+use crate::pdf::{self, PdfPageData};
 
 const MAX_TEXT: u64 = 512 * 1024;
 const MAX_IMAGE: u64 = 32 * 1024 * 1024;
@@ -72,6 +73,7 @@ pub enum PreviewData {
         meta: MediaMeta,
         thumbnail: Option<DecodedImage>,
     },
+    Pdf(PdfPageData),
     Binary {
         size: u64,
     },
@@ -116,6 +118,11 @@ pub enum Preview {
     Media {
         meta: MediaMeta,
         thumbnail: Option<egui::TextureHandle>,
+    },
+    Pdf {
+        page_index: usize,
+        total_pages: usize,
+        texture: egui::TextureHandle,
     },
     Binary {
         size: u64,
@@ -199,6 +206,26 @@ impl Preview {
                 });
                 Preview::Media { meta, thumbnail }
             }
+            PreviewData::Pdf(pdf) => {
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [pdf.width, pdf.height],
+                    &pdf.rgba,
+                );
+                let texture = ctx.load_texture(
+                    format!(
+                        "preview-pdf:{}:{}",
+                        path.display(),
+                        pdf.page_index
+                    ),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                Preview::Pdf {
+                    page_index: pdf.page_index,
+                    total_pages: pdf.total_pages,
+                    texture,
+                }
+            }
             PreviewData::Binary { size } => Preview::Binary { size },
             PreviewData::TooLarge { size, reason } => {
                 Preview::TooLarge { size, reason }
@@ -210,6 +237,16 @@ impl Preview {
 
 pub trait Previewer: Send + Sync {
     fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData>;
+
+    fn preview_page(
+        &self,
+        entry: &Entry,
+        show_hidden: bool,
+        page: usize,
+    ) -> Option<PreviewData> {
+        let _ = page;
+        self.preview(entry, show_hidden)
+    }
 }
 
 pub struct DirPreviewer;
@@ -302,6 +339,7 @@ pub fn preview_archive_entry(
     archive_path: &Path,
     entry: &Entry,
     show_hidden: bool,
+    page: usize,
 ) -> PreviewData {
     let inner = entry.path.to_string_lossy().replace('\\', "/");
     if entry.is_dir() {
@@ -394,6 +432,29 @@ pub fn preview_archive_entry(
         ) {
             Ok(archive::BoundedRead::Bytes(bytes)) => {
                 preview_markdown_bytes(&bytes, entry.size)
+            }
+            Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
+                size,
+                reason: "文件过大",
+            },
+            Err(err) => PreviewData::Error(err.to_string()),
+        };
+    }
+    if pdf::is_pdf(&entry.path) {
+        return match archive::read_archive_file_bounded(
+            archive_path,
+            &inner,
+            pdf::MAX_PDF_BYTES,
+        ) {
+            Ok(archive::BoundedRead::Bytes(bytes)) => {
+                match pdf::render_pdf_page_bytes(
+                    &bytes,
+                    page,
+                    pdf::MAX_PDF_DIM,
+                ) {
+                    Ok(data) => PreviewData::Pdf(data),
+                    Err(err) => PreviewData::Error(err),
+                }
             }
             Ok(archive::BoundedRead::TooLarge(size)) => PreviewData::TooLarge {
                 size,
@@ -728,6 +789,43 @@ fn load_svg_bytes(bytes: &[u8]) -> PreviewData {
     }
 }
 
+pub struct PdfPreviewer;
+
+impl Previewer for PdfPreviewer {
+    fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData> {
+        self.preview_page(entry, show_hidden, 0)
+    }
+
+    fn preview_page(
+        &self,
+        entry: &Entry,
+        _show_hidden: bool,
+        page: usize,
+    ) -> Option<PreviewData> {
+        if entry.is_dir() || !pdf::is_pdf(&entry.path) {
+            return None;
+        }
+        if entry.size > pdf::MAX_PDF_BYTES {
+            return Some(PreviewData::TooLarge {
+                size: entry.size,
+                reason: "文件过大",
+            });
+        }
+        Some(load_pdf_file(&entry.path, page, entry.size))
+    }
+}
+
+fn load_pdf_file(path: &Path, page: usize, reported_size: u64) -> PreviewData {
+    match pdf::render_pdf_page_file(path, page, reported_size) {
+        Ok(data) => PreviewData::Pdf(data),
+        Err(pdf::PdfLoadError::TooLarge(size)) => PreviewData::TooLarge {
+            size,
+            reason: "文件过大",
+        },
+        Err(pdf::PdfLoadError::Error(message)) => PreviewData::Error(message),
+    }
+}
+
 pub struct MediaPreviewer;
 
 impl Previewer for MediaPreviewer {
@@ -773,6 +871,7 @@ impl PreviewPipeline {
             Box::new(MediaPreviewer),
             Box::new(MarkdownPreviewer),
             Box::new(OfficePreviewer),
+            Box::new(PdfPreviewer),
             Box::new(TextPreviewer),
         ])
     }
@@ -781,10 +880,20 @@ impl PreviewPipeline {
         Self { previewers }
     }
 
+    #[cfg(test)]
     pub fn preview(&self, entry: &Entry, show_hidden: bool) -> Option<PreviewData> {
+        self.preview_page(entry, show_hidden, 0)
+    }
+
+    pub fn preview_page(
+        &self,
+        entry: &Entry,
+        show_hidden: bool,
+        page: usize,
+    ) -> Option<PreviewData> {
         self.previewers
             .iter()
-            .find_map(|previewer| previewer.preview(entry, show_hidden))
+            .find_map(|previewer| previewer.preview_page(entry, show_hidden, page))
     }
 }
 
@@ -910,6 +1019,7 @@ pub struct PreviewKey {
     pub modified: Option<SystemTime>,
     pub show_hidden: bool,
     pub archive: Option<PathBuf>,
+    pub page: usize,
 }
 
 impl PreviewKey {
@@ -920,11 +1030,17 @@ impl PreviewKey {
             modified: entry.modified,
             show_hidden,
             archive: None,
+            page: 0,
         }
     }
 
     pub fn with_archive(mut self, archive: Option<&Path>) -> Self {
         self.archive = archive.map(Path::to_path_buf);
+        self
+    }
+
+    pub fn with_page(mut self, page: usize) -> Self {
+        self.page = page;
         self
     }
 }
@@ -1145,6 +1261,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         let key_b = PreviewKey {
             path: PathBuf::from("/tmp/b.txt"),
@@ -1152,6 +1269,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         let key_c = PreviewKey {
             path: PathBuf::from("/tmp/c.txt"),
@@ -1159,6 +1277,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 2 });
@@ -1180,6 +1299,7 @@ mod tests {
             modified,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         cache.insert(key.clone(), Preview::Binary { size: 4 });
         assert!(cache.get(&key).is_some());
@@ -1206,6 +1326,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         let key_b = PreviewKey {
             path: dir.join("b.txt"),
@@ -1213,6 +1334,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         let key_other = PreviewKey {
             path: PathBuf::from("/tmp/other/c.txt"),
@@ -1220,6 +1342,7 @@ mod tests {
             modified: None,
             show_hidden: false,
             archive: None,
+            page: 0,
         };
         cache.insert(key_a.clone(), Preview::Binary { size: 1 });
         cache.insert(key_b.clone(), Preview::Binary { size: 1 });
@@ -1474,6 +1597,7 @@ mod tests {
             &zip_path,
             &inner_entry("dir", "dir", Kind::Dir),
             false,
+            0,
         ) {
             PreviewData::Dir {
                 total,
@@ -1492,6 +1616,7 @@ mod tests {
             &zip_path,
             &inner_entry("note.txt", "dir/note.txt", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Text {
                 content,
@@ -1508,6 +1633,7 @@ mod tests {
             &zip_path,
             &inner_entry("gbk.txt", "dir/gbk.txt", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Text {
                 content, encoding, ..
@@ -1521,6 +1647,7 @@ mod tests {
             &zip_path,
             &inner_entry("bin.dat", "dir/bin.dat", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Binary { size } => assert_eq!(size, 4),
             _ => panic!("expected binary preview"),
@@ -1654,6 +1781,7 @@ mod tests {
             &zip_path,
             &inner_entry("readme.md", "docs/readme.md", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Markdown { doc, raw, encoding } => {
                 assert_eq!(encoding, "UTF-8");
@@ -1674,6 +1802,7 @@ mod tests {
             &zip_path,
             &inner_entry("report.docx", "docs/report.docx", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Document(doc) => assert_eq!(doc.blocks.len(), 3),
             _ => panic!("expected archive docx preview"),
@@ -1682,6 +1811,7 @@ mod tests {
             &zip_path,
             &inner_entry("deck.pptx", "docs/deck.pptx", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Slides(deck) => assert_eq!(deck.total_slides, 3),
             _ => panic!("expected archive pptx preview"),
@@ -1690,6 +1820,7 @@ mod tests {
             &zip_path,
             &inner_entry("book.xlsx", "docs/book.xlsx", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Spreadsheet(book) => {
                 assert_eq!(book.sheets.len(), 2)
@@ -1781,6 +1912,7 @@ mod tests {
             &zip_path,
             &inner_entry("icon.svg", "art/icon.svg", Kind::File),
             false,
+            0,
         ) {
             PreviewData::Image {
                 width,
@@ -1793,6 +1925,99 @@ mod tests {
                 assert_eq!((orig_width, orig_height), (80, 40));
             }
             _ => panic!("expected archive svg image preview"),
+        }
+    }
+
+    #[test]
+    fn pipeline_routes_pdf_to_pdf_preview() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("report.pdf");
+        fs::write(&path, crate::pdf::test_helpers::sample_pdf()).unwrap();
+        let pipeline = PreviewPipeline::default_pipeline();
+        match pipeline.preview(&file_entry(&path), false) {
+            Some(PreviewData::Pdf(page)) => {
+                assert_eq!(page.page_index, 0);
+                assert_eq!(page.total_pages, 2);
+                assert!(page.width > 0 && page.height > 0);
+                assert_eq!(page.rgba.len(), page.width * page.height * 4);
+            }
+            _ => panic!("expected pdf preview"),
+        }
+        match pipeline.preview_page(&file_entry(&path), false, 1) {
+            Some(PreviewData::Pdf(page)) => {
+                assert_eq!(page.page_index, 1);
+                assert_eq!(page.total_pages, 2);
+            }
+            _ => panic!("expected second pdf page preview"),
+        }
+    }
+
+    #[test]
+    fn pdf_previewer_reports_too_large_without_reading() {
+        let tmp = TempDir::new();
+        let entry = Entry {
+            name: "huge.pdf".to_owned(),
+            path: tmp.path().join("huge.pdf"),
+            kind: Kind::File,
+            size: pdf::MAX_PDF_BYTES + 1,
+            modified: None,
+            hidden: false,
+        };
+        match PdfPreviewer.preview(&entry, false) {
+            Some(PreviewData::TooLarge { size, reason }) => {
+                assert_eq!(size, pdf::MAX_PDF_BYTES + 1);
+                assert_eq!(reason, "文件过大");
+            }
+            _ => panic!("expected too-large pdf preview"),
+        }
+    }
+
+    #[test]
+    fn preview_archive_entry_previews_pdf_inside_zip() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("docs.zip");
+        let pdf = crate::pdf::test_helpers::sample_pdf();
+        crate::archive::test_helpers::write_zip(
+            &zip_path,
+            &[("docs/report.pdf", pdf.as_slice())],
+        );
+        match preview_archive_entry(
+            &zip_path,
+            &inner_entry("report.pdf", "docs/report.pdf", Kind::File),
+            false,
+            1,
+        ) {
+            PreviewData::Pdf(page) => {
+                assert_eq!(page.page_index, 1);
+                assert_eq!(page.total_pages, 2);
+                assert!(page.width > 0 && page.height > 0);
+            }
+            _ => panic!("expected archive pdf preview"),
+        }
+    }
+
+    #[test]
+    fn cache_key_distinguishes_pdf_pages() {
+        let entry = Entry {
+            name: "report.pdf".to_owned(),
+            path: PathBuf::from("/tmp/report.pdf"),
+            kind: Kind::File,
+            size: 100,
+            modified: None,
+            hidden: false,
+        };
+        let page0 = PreviewKey::from_entry(&entry, false).with_page(0);
+        let page1 = PreviewKey::from_entry(&entry, false).with_page(1);
+        assert_ne!(page0, page1);
+
+        let mut cache = PreviewCache::new(4);
+        cache.insert(page0.clone(), Preview::Binary { size: 1 });
+        assert!(cache.get(&page1).is_none());
+        cache.insert(page1.clone(), Preview::Binary { size: 2 });
+        assert!(cache.get(&page0).is_some());
+        match cache.get(&page1) {
+            Some(Preview::Binary { size }) => assert_eq!(size, 2),
+            _ => panic!("expected cached page 1 preview"),
         }
     }
 }

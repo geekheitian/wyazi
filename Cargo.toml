@@ -22,3 +22,4 @@ pulldown-cmark = { version = "0.13", default-features = false }
 calamine = "0.27"
 quick-xml = "0.37"
 resvg = "0.45"
+hayro = "0.10"

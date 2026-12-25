@@ -138,6 +138,8 @@ pub struct App {
     pub preview_key: Option<PreviewKey>,
     pub markdown_source_mode: bool,
     pub preview_sheet: usize,
+    pub preview_page: usize,
+    pub preview_total_pages: Option<usize>,
     pub preview_req_id: u64,
     pub pending_preview: Option<PendingPreview>,
     pub preview_cache: PreviewCache,
@@ -262,6 +264,8 @@ impl App {
             preview_key: None,
             markdown_source_mode: false,
             preview_sheet: 0,
+            preview_page: 0,
+            preview_total_pages: None,
             preview_req_id: 0,
             pending_preview: None,
             preview_cache: PreviewCache::new(PREVIEW_CACHE_CAPACITY),
@@ -435,6 +439,8 @@ impl App {
         self.preview = None;
         self.preview_path = None;
         self.preview_key = None;
+        self.preview_page = 0;
+        self.preview_total_pages = None;
         self.pending_preview = None;
         self.preview_req_id = self.preview_req_id.wrapping_add(1);
         if self.active_tab().loaded_show_hidden != Some(self.show_hidden) {
@@ -844,6 +850,17 @@ impl App {
         }
         let preview =
             Preview::from_data(ctx, &response.key.path, response.data);
+        if let Preview::Pdf {
+            page_index,
+            total_pages,
+            ..
+        } = &preview
+        {
+            self.preview_page = *page_index;
+            self.preview_total_pages = Some(*total_pages);
+        } else {
+            self.preview_total_pages = None;
+        }
         if !matches!(preview, Preview::Error(_)) {
             self.preview_cache.insert(response.key.clone(), preview.clone());
         }
@@ -865,6 +882,8 @@ impl App {
                 self.preview = None;
                 self.preview_path = None;
                 self.preview_key = None;
+                self.preview_page = 0;
+                self.preview_total_pages = None;
                 self.pending_preview = None;
                 self.preview_req_id = self.preview_req_id.wrapping_add(1);
             }
@@ -875,25 +894,49 @@ impl App {
             .location
             .archive_path()
             .map(Path::to_path_buf);
-        let key = PreviewKey::from_entry(&entry, self.show_hidden)
+        let base_key = PreviewKey::from_entry(&entry, self.show_hidden)
             .with_archive(archive_source.as_deref());
+        let file_changed = self.preview_key.as_ref().is_none_or(|existing| {
+            existing.path != base_key.path || existing.archive != base_key.archive
+        });
+        if file_changed {
+            self.preview_page = 0;
+            self.preview_total_pages = None;
+            self.preview_sheet = 0;
+        }
+        let key = base_key.with_page(self.preview_page);
         if self.preview_key.as_ref() != Some(&key) {
             self.preview_key = Some(key.clone());
-            self.preview_sheet = 0;
             self.preview_req_id = self.preview_req_id.wrapping_add(1);
             self.pending_preview = None;
             if let Some(cached) = self.preview_cache.get(&key) {
+                if let Preview::Pdf {
+                    page_index,
+                    total_pages,
+                    ..
+                } = &cached
+                {
+                    self.preview_page = *page_index;
+                    self.preview_total_pages = Some(*total_pages);
+                } else {
+                    self.preview_total_pages = None;
+                }
                 self.preview = Some(cached);
                 self.preview_path = Some(entry.path.clone());
             } else {
                 self.preview = None;
                 self.preview_path = None;
+                let due = if file_changed {
+                    Instant::now() + PREVIEW_DEBOUNCE
+                } else {
+                    Instant::now()
+                };
                 self.pending_preview = Some(PendingPreview {
                     req_id: self.preview_req_id,
                     entry,
                     cache_key: key,
                     archive_source,
-                    due: Instant::now() + PREVIEW_DEBOUNCE,
+                    due,
                 });
             }
         }
@@ -902,12 +945,14 @@ impl App {
             if now >= pending.due {
                 let pending = self.pending_preview.take();
                 if let Some(pending) = pending {
+                    let page = pending.cache_key.page;
                     self.preview_worker.submit(PreviewRequest {
                         req_id: pending.req_id,
                         show_hidden: pending.cache_key.show_hidden,
                         entry: pending.entry,
                         key: pending.cache_key,
                         archive_source: pending.archive_source,
+                        page,
                         ctx: Some(ctx.clone()),
                     });
                 }
@@ -1275,6 +1320,20 @@ impl App {
                 }
                 self.set_status(message);
             }
+        }
+    }
+
+    pub fn prev_preview_page(&mut self) {
+        if self.preview_total_pages.is_some() && self.preview_page > 0 {
+            self.preview_page -= 1;
+        }
+    }
+
+    pub fn next_preview_page(&mut self) {
+        if let Some(total_pages) = self.preview_total_pages
+            && self.preview_page + 1 < total_pages
+        {
+            self.preview_page += 1;
         }
     }
 
@@ -1897,6 +1956,8 @@ impl App {
             Action::CalcSize => self.calc_size(),
             Action::CancelSizeCalc => self.cancel_size_calc(),
             Action::CopyPreviewText => self.copy_preview_text(),
+            Action::PrevPreviewPage => self.prev_preview_page(),
+            Action::NextPreviewPage => self.next_preview_page(),
         }
     }
 }
@@ -3471,6 +3532,70 @@ mod tests {
         select_entry_named(&mut app, "b.xlsx");
         wait_for_preview(&mut app, &ctx);
         assert_eq!(app.preview_sheet, 0);
+    }
+
+    #[test]
+    fn pdf_page_actions_step_clamp_and_reset_on_selection_change() {
+        let tmp = TempDir::new();
+        let pdf = crate::pdf::test_helpers::sample_pdf();
+        fs::write(tmp.path().join("a.pdf"), &pdf).unwrap();
+        fs::write(tmp.path().join("b.pdf"), &pdf).unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        let ctx = egui::Context::default();
+
+        select_entry_named(&mut app, "a.pdf");
+        wait_for_preview(&mut app, &ctx);
+        assert!(matches!(
+            app.preview,
+            Some(Preview::Pdf {
+                page_index: 0,
+                total_pages: 2,
+                ..
+            })
+        ));
+        assert_eq!(app.preview_page, 0);
+
+        app.dispatch(Action::PrevPreviewPage);
+        assert_eq!(app.preview_page, 0);
+
+        app.dispatch(Action::NextPreviewPage);
+        assert_eq!(app.preview_page, 1);
+        wait_for_preview(&mut app, &ctx);
+        assert!(matches!(
+            app.preview,
+            Some(Preview::Pdf {
+                page_index: 1,
+                total_pages: 2,
+                ..
+            })
+        ));
+
+        app.dispatch(Action::NextPreviewPage);
+        assert_eq!(app.preview_page, 1);
+
+        app.dispatch(Action::PrevPreviewPage);
+        assert_eq!(app.preview_page, 0);
+        wait_for_preview(&mut app, &ctx);
+        assert!(matches!(
+            app.preview,
+            Some(Preview::Pdf { page_index: 0, .. })
+        ));
+
+        app.dispatch(Action::NextPreviewPage);
+        wait_for_preview(&mut app, &ctx);
+        assert_eq!(app.preview_page, 1);
+
+        select_entry_named(&mut app, "b.pdf");
+        wait_for_preview(&mut app, &ctx);
+        assert_eq!(app.preview_page, 0);
+        assert!(matches!(
+            app.preview,
+            Some(Preview::Pdf {
+                page_index: 0,
+                total_pages: 2,
+                ..
+            })
+        ));
     }
 
     fn wait_for_size_calc(app: &mut App) {

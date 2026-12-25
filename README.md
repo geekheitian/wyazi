@@ -38,6 +38,9 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
   `.xlsx`/`.xls`/`.ods` sheet tabs with a bounded tabular grid, and `.pptx`
   slides with ordered text extraction; also works for Office files inside
   `.zip`/`.tar` archives
+- PDF first-page and paginated preview rendered asynchronously in pure Rust
+  (`hayro`), with page-aware LRU caching, `[`/`]` page flipping, page count
+  display, system CJK font fallback, and PDF previews inside archives
 - File operations: copy/cut/paste, recycle-bin delete, rename, create file/folder
   - Multi-select (`Space`, `v` range select, `Ctrl/Cmd+a` toggle-all) for batch
     copy, move, and recycle-bin delete
@@ -92,6 +95,7 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `z` | directory history quick jump |
 | `m` | toggle Markdown rendered / source preview |
 | `i` | calculate total size of selected / marked items (`du`) |
+| `[` / `]` | previous / next page in PDF preview |
 
 Mouse: click to select, double-click to open, right-click for the built-in
 context menu.
@@ -123,6 +127,8 @@ undo = "u"
 extract_archive = "e"
 toggle_markdown_source = "m"
 calc_size = "i"
+prev_preview_page = "["
+next_preview_page = "]"
 ```
 
 Key values support single keys such as `j`, `G`, `Space`, `\` and modifier
@@ -196,4 +202,4 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Native drag-out, PDF preview (v0.4 roadmap)
+- Native drag-out (v0.4 roadmap)

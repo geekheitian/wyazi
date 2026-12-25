@@ -221,6 +221,8 @@ impl Keymap {
             Key::Z if unmodified => Some(Action::OpenHistory),
             Key::M if unmodified => Some(Action::ToggleMarkdownSource),
             Key::I if unmodified => Some(Action::CalcSize),
+            Key::OpenBracket if unmodified => Some(Action::PrevPreviewPage),
+            Key::CloseBracket if unmodified => Some(Action::NextPreviewPage),
             _ => None,
         }
     }
@@ -271,6 +273,8 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "open_history" => Action::OpenHistory,
         "toggle_markdown_source" => Action::ToggleMarkdownSource,
         "calc_size" => Action::CalcSize,
+        "prev_preview_page" => Action::PrevPreviewPage,
+        "next_preview_page" => Action::NextPreviewPage,
         _ => return None,
     })
 }
@@ -315,6 +319,8 @@ pub fn action_name(action: &Action) -> Option<&'static str> {
         Action::OpenHistory => "open_history",
         Action::ToggleMarkdownSource => "toggle_markdown_source",
         Action::CalcSize => "calc_size",
+        Action::PrevPreviewPage => "prev_preview_page",
+        Action::NextPreviewPage => "next_preview_page",
         _ => return None,
     })
 }
@@ -805,5 +811,57 @@ mod tests {
             Some(Action::CalcSize)
         );
         assert_eq!(map.resolve(Key::I, Modifiers::NONE, 5), None);
+    }
+
+    #[test]
+    fn bracket_keys_page_pdf_preview_and_config_override() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::OpenBracket, Modifiers::NONE, 5),
+            Some(Action::PrevPreviewPage)
+        );
+        assert_eq!(
+            map.resolve(Key::CloseBracket, Modifiers::NONE, 5),
+            Some(Action::NextPreviewPage)
+        );
+        assert_eq!(
+            map.resolve(Key::OpenBracket, Modifiers::SHIFT, 5),
+            None
+        );
+        assert_eq!(
+            map.resolve(Key::CloseBracket, Modifiers::CTRL, 5),
+            None
+        );
+        assert_eq!(
+            action_from_name("prev_preview_page"),
+            Some(Action::PrevPreviewPage)
+        );
+        assert_eq!(
+            action_from_name("next_preview_page"),
+            Some(Action::NextPreviewPage)
+        );
+        assert_eq!(
+            action_name(&Action::PrevPreviewPage),
+            Some("prev_preview_page")
+        );
+        assert_eq!(
+            action_name(&Action::NextPreviewPage),
+            Some("next_preview_page")
+        );
+
+        let mut keys = BTreeMap::new();
+        keys.insert("prev_preview_page".to_owned(), "p".to_owned());
+        keys.insert("next_preview_page".to_owned(), "n".to_owned());
+        let mut map = Keymap::with_keys(&keys);
+        assert_eq!(
+            map.resolve(Key::P, Modifiers::NONE, 5),
+            Some(Action::PrevPreviewPage)
+        );
+        assert_eq!(
+            map.resolve(Key::N, Modifiers::NONE, 5),
+            Some(Action::NextPreviewPage)
+        );
+        assert_eq!(map.resolve(Key::OpenBracket, Modifiers::NONE, 5), None);
+        assert_eq!(map.resolve(Key::CloseBracket, Modifiers::NONE, 5), None);
     }
 }

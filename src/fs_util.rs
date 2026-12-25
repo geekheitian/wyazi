@@ -186,6 +186,50 @@ pub(crate) fn is_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn cjk_font_candidates() -> Vec<PathBuf> {
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(|dir| PathBuf::from(dir).join("Fonts"))
+        .unwrap_or_else(|| PathBuf::from("C:/Windows/Fonts"));
+    ["Deng.ttf", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
+        .iter()
+        .map(|name| fonts_dir.join(name))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn cjk_font_candidates() -> Vec<PathBuf> {
+    [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn cjk_font_candidates() -> Vec<PathBuf> {
+    [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn cjk_font_candidates() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut value = bytes as f64;

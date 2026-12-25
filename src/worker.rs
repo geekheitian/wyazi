@@ -106,6 +106,7 @@ pub struct PreviewRequest {
     pub key: PreviewKey,
     pub show_hidden: bool,
     pub archive_source: Option<PathBuf>,
+    pub page: usize,
     pub ctx: Option<egui::Context>,
 }
 
@@ -157,9 +158,10 @@ fn preview_worker_loop(
                 archive_path,
                 &request.entry,
                 request.show_hidden,
+                request.page,
             ),
             None => pipeline
-                .preview(&request.entry, request.show_hidden)
+                .preview_page(&request.entry, request.show_hidden, request.page)
                 .unwrap_or_else(|| {
                     PreviewData::Error("没有可用的预览器".to_owned())
                 }),
@@ -793,6 +795,7 @@ mod tests {
             key,
             show_hidden: false,
             archive_source: None,
+            page: 0,
             ctx: None,
         });
         let response = worker

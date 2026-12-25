@@ -990,6 +990,17 @@ fn preview_panel(
                     Some(Preview::Media { meta, .. }) => {
                         ui.weak(format!("[{}]", meta.kind_label));
                     }
+                    Some(Preview::Pdf {
+                        page_index,
+                        total_pages,
+                        ..
+                    }) => {
+                        ui.weak(format!(
+                            "[PDF · {}/{} 页]",
+                            page_index + 1,
+                            total_pages
+                        ));
+                    }
                     _ => {}
                 }
                 if matches!(
@@ -1015,6 +1026,32 @@ fn preview_panel(
                                     actions.push(Action::ToggleMarkdownSource);
                                 }
                             }
+                        },
+                    );
+                }
+                if let Some(Preview::Pdf {
+                    page_index,
+                    total_pages,
+                    ..
+                }) = &app.preview
+                {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add_enabled_ui(
+                                page_index + 1 < *total_pages,
+                                |ui| {
+                                    if ui.small_button("下一页 (])").clicked()
+                                    {
+                                        actions.push(Action::NextPreviewPage);
+                                    }
+                                },
+                            );
+                            ui.add_enabled_ui(*page_index > 0, |ui| {
+                                if ui.small_button("上一页 ([)").clicked() {
+                                    actions.push(Action::PrevPreviewPage);
+                                }
+                            });
                         },
                     );
                 }
@@ -1208,6 +1245,30 @@ fn preview_panel(
                                 ui.weak("按 l 使用系统默认应用打开");
                             });
                     }
+                }
+                Some(Preview::Pdf { texture, .. }) => {
+                    let avail = ui.available_size();
+                    let inner_w = (avail.x - 2.0).max(1.0);
+                    let inner_h = (avail.y - 2.0).max(1.0);
+                    let tex_size = texture.resolution_vec2();
+                    let scale = (inner_w / tex_size.x)
+                        .min(inner_h / tex_size.y)
+                        .clamp(0.05, 1.0);
+                    let shown = tex_size * scale;
+                    egui::Frame::new()
+                        .fill(palette.card_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            palette.table_border,
+                        ))
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::new(
+                                egui::load::SizedTexture::new(
+                                    texture.id(),
+                                    shown,
+                                ),
+                            ));
+                        });
                 }
                 Some(Preview::Binary { size }) => {
                     ui.label(format!(

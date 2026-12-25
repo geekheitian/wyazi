@@ -72,4 +72,6 @@ pub enum Action {
     CalcSize,
     CancelSizeCalc,
     CopyPreviewText,
+    PrevPreviewPage,
+    NextPreviewPage,
 }
