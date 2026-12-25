@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::action::Action;
+use crate::bookmarks::BookmarkStore;
+use crate::config::{Config, ThemeMode};
 use crate::fs_util::{self, Entry};
+use crate::history::{self, DirHistory};
 use crate::keymap::Keymap;
 use crate::preview::{
     PREVIEW_CACHE_CAPACITY, Preview, PreviewCache, PreviewKey, PreviewPipeline,
 };
 use crate::tab::Tab;
+use crate::theme;
 use crate::worker::{
     DirRequest, DirResponse, DirTarget, DirWorker, FileOpEvent, FileOpKind,
     FileOpRequest, FileOpWorker, PreviewRequest, PreviewResponse,
@@ -22,6 +26,7 @@ use crate::worker::{
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 /// Coalesce bursts of filesystem events before reloading the directory.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+const MAX_CLOSED_TABS: usize = 20;
 
 #[derive(Clone)]
 pub enum Dialog {
@@ -60,9 +65,56 @@ pub struct PendingPreview {
     pub due: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Picker {
+    Bookmarks { query: String, selected: usize },
+    History { query: String, selected: usize },
+}
+
+impl Picker {
+    pub fn query(&self) -> &str {
+        match self {
+            Picker::Bookmarks { query, .. } | Picker::History { query, .. } => {
+                query
+            }
+        }
+    }
+
+    pub fn selected(&self) -> usize {
+        match self {
+            Picker::Bookmarks { selected, .. }
+            | Picker::History { selected, .. } => *selected,
+        }
+    }
+
+    pub fn set_query(&mut self, value: String) {
+        match self {
+            Picker::Bookmarks { query, selected }
+            | Picker::History { query, selected } => {
+                *query = value;
+                *selected = 0;
+            }
+        }
+    }
+
+    pub fn set_selected(&mut self, value: usize) {
+        match self {
+            Picker::Bookmarks { selected, .. }
+            | Picker::History { selected, .. } => *selected = value,
+        }
+    }
+}
+
 pub struct App {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    pub closed_tabs: Vec<PathBuf>,
+    pub config: Config,
+    pub bookmarks: BookmarkStore,
+    pub history: DirHistory,
+    pub picker: Option<Picker>,
+    pub picker_focus: bool,
+    pub picker_scroll_to_selected: bool,
     pub show_hidden: bool,
     pub three_pane: bool,
     pub drives: Vec<PathBuf>,
@@ -95,6 +147,8 @@ pub struct App {
     watched_dir: Option<PathBuf>,
     watch_rx: Option<Receiver<notify::Result<Event>>>,
     watch_dirty_since: Option<Instant>,
+    bookmarks_path: Option<PathBuf>,
+    history_path: Option<PathBuf>,
 }
 
 impl App {
@@ -107,18 +161,68 @@ impl App {
             exe_dir.as_deref(),
             fs_util::home(),
         );
-        let mut app = Self::with_cwd(cwd);
+        let data_dir = fs_util::config_dir();
+        let mut app = Self::with_storage(cwd, Some(data_dir));
         app.ctx = Some(ctx.clone());
+        theme::apply_theme(ctx, app.config.theme);
         app.ensure_watcher();
+        if app.three_pane {
+            app.request_parent_dir();
+        }
         app
     }
 
+    #[cfg(test)]
     pub(crate) fn with_cwd(cwd: PathBuf) -> Self {
+        Self::with_storage(cwd, None)
+    }
+
+    pub(crate) fn with_storage(
+        cwd: PathBuf,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        let (config, config_warning, bookmarks, history, bookmarks_path, history_path) =
+            match data_dir {
+                Some(dir) => {
+                    let config_path = dir.join("wyazi.toml");
+                    let (config, warning) = Config::load_from(&config_path);
+                    let bookmarks_path = dir.join("bookmarks.toml");
+                    let history_path = dir.join("history.toml");
+                    let bookmarks = BookmarkStore::load(&bookmarks_path);
+                    let history = DirHistory::load(&history_path);
+                    (
+                        config,
+                        warning,
+                        bookmarks,
+                        history,
+                        Some(bookmarks_path),
+                        Some(history_path),
+                    )
+                }
+                None => (
+                    Config::default(),
+                    None,
+                    BookmarkStore::default(),
+                    DirHistory::default(),
+                    None,
+                    None,
+                ),
+            };
+        let show_hidden = config.show_hidden;
+        let three_pane = config.three_pane;
+        let keymap = Keymap::with_keys(&config.keys);
         let mut app = Self {
-            tabs: vec![Tab::new(cwd)],
+            tabs: vec![Tab::new(cwd.clone())],
             active_tab: 0,
-            show_hidden: false,
-            three_pane: false,
+            closed_tabs: Vec::new(),
+            config,
+            bookmarks,
+            history,
+            picker: None,
+            picker_focus: false,
+            picker_scroll_to_selected: false,
+            show_hidden,
+            three_pane,
             drives: fs_util::drives(),
             preview: None,
             preview_path: None,
@@ -134,7 +238,7 @@ impl App {
             dialog_focus: false,
             pending_delete: None,
             filter_focus: false,
-            keymap: Keymap::new(),
+            keymap,
             ime_composing: false,
             page_step: 5,
             ctx: None,
@@ -151,21 +255,32 @@ impl App {
             watched_dir: None,
             watch_rx: None,
             watch_dirty_since: None,
+            bookmarks_path,
+            history_path,
         };
         app.load_initial_sync();
+        if let Some(warning) = config_warning {
+            app.set_error(warning);
+        }
+        app.record_history_visit(&cwd);
         app
     }
 
     fn load_initial_sync(&mut self) {
         let cwd = self.active_tab().cwd.clone();
-        let result = fs_util::read_dir(&cwd, self.show_hidden);
+        let show_hidden = self.show_hidden;
+        let result = fs_util::read_dir(&cwd, show_hidden);
         let error = match result {
             Ok(entries) => {
-                self.active_tab_mut().apply_entries(entries, None);
+                let tab = self.active_tab_mut();
+                tab.loaded_show_hidden = Some(show_hidden);
+                tab.apply_entries(entries, None);
                 None
             }
             Err(err) => {
-                self.active_tab_mut().apply_entries(Vec::new(), None);
+                let tab = self.active_tab_mut();
+                tab.loaded_show_hidden = Some(show_hidden);
+                tab.apply_entries(Vec::new(), None);
                 Some(err)
             }
         };
@@ -188,6 +303,271 @@ impl App {
         self.active_tab().selected_entry()
     }
 
+    fn record_history_visit(&mut self, path: &Path) {
+        self.history.record(path, history::current_unix_secs());
+        self.save_history();
+    }
+
+    fn save_history(&mut self) {
+        let Some(path) = self.history_path.clone() else {
+            return;
+        };
+        if let Err(err) = self.history.save(&path) {
+            self.set_error(format!("无法保存目录历史: {err}"));
+        }
+    }
+
+    fn save_bookmarks(&mut self) {
+        let Some(path) = self.bookmarks_path.clone() else {
+            return;
+        };
+        if let Err(err) = self.bookmarks.save(&path) {
+            self.set_error(format!("无法保存书签: {err}"));
+        }
+    }
+
+    pub fn new_tab(&mut self, path: PathBuf) {
+        self.tabs.push(Tab::new(path.clone()));
+        self.active_tab = self.tabs.len() - 1;
+        self.reload_to(None);
+        self.record_history_visit(&path);
+    }
+
+    fn push_closed_tab(&mut self, path: PathBuf) {
+        self.closed_tabs.push(path);
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() <= 1 {
+            self.set_status("已是最后一个标签页");
+            return;
+        }
+        if index >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(index);
+        self.push_closed_tab(removed.cwd);
+        let old_active = self.active_tab;
+        if index < old_active {
+            self.active_tab -= 1;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        if index == old_active {
+            self.after_tab_switch();
+        } else {
+            self.ensure_watcher();
+        }
+    }
+
+    pub fn reopen_tab(&mut self) {
+        let Some(path) = self.closed_tabs.pop() else {
+            self.set_status("没有可恢复的标签页");
+            return;
+        };
+        if !path.is_dir() {
+            self.set_error(format!(
+                "目录不存在，无法恢复标签页: {}",
+                path.display()
+            ));
+            return;
+        }
+        self.new_tab(path);
+    }
+
+    pub fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.active_tab = index;
+        self.after_tab_switch();
+        let cwd = self.active_tab().cwd.clone();
+        self.record_history_visit(&cwd);
+    }
+
+    fn after_tab_switch(&mut self) {
+        self.ensure_watcher();
+        self.preview = None;
+        self.preview_path = None;
+        self.preview_key = None;
+        self.pending_preview = None;
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
+        if self.active_tab().loaded_show_hidden != Some(self.show_hidden) {
+            self.reload();
+            return;
+        }
+        let needs_parent = {
+            let tab = self.active_tab();
+            tab.parent_cwd.as_deref() != tab.cwd.parent()
+        };
+        if self.three_pane && needs_parent {
+            self.request_parent_dir();
+        }
+    }
+
+    pub fn next_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let next = (self.active_tab + 1) % self.tabs.len();
+        self.switch_tab(next);
+    }
+
+    pub fn prev_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+        self.switch_tab(prev);
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.config.theme = match self.config.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        if let Some(ctx) = &self.ctx {
+            theme::apply_theme(ctx, self.config.theme);
+        }
+        let label = match self.config.theme {
+            ThemeMode::Dark => "暗色",
+            ThemeMode::Light => "亮色",
+        };
+        self.set_status(format!("已切换为{label}主题"));
+    }
+
+    pub fn toggle_bookmark(&mut self) {
+        let cwd = self.active_tab().cwd.clone();
+        if self.bookmarks.remove(&cwd) {
+            self.save_bookmarks();
+            self.clamp_picker_selected();
+            self.set_status(format!("已移除书签: {}", cwd.display()));
+        } else if self.bookmarks.add(&cwd) {
+            self.save_bookmarks();
+            self.set_status(format!("已添加书签: {}", cwd.display()));
+        } else {
+            self.set_status("该书签已存在");
+        }
+    }
+
+    pub fn open_bookmarks(&mut self) {
+        self.picker = Some(Picker::Bookmarks {
+            query: String::new(),
+            selected: 0,
+        });
+        self.picker_focus = true;
+        self.picker_scroll_to_selected = false;
+        self.ime_composing = false;
+    }
+
+    pub fn open_history(&mut self) {
+        self.picker = Some(Picker::History {
+            query: String::new(),
+            selected: 0,
+        });
+        self.picker_focus = true;
+        self.picker_scroll_to_selected = false;
+        self.ime_composing = false;
+    }
+
+    pub fn close_picker(&mut self) {
+        self.picker = None;
+        self.picker_focus = false;
+        self.picker_scroll_to_selected = false;
+    }
+
+    pub fn update_picker_query(&mut self, query: String) {
+        if let Some(picker) = self.picker.as_mut() {
+            picker.set_query(query);
+        }
+    }
+
+    pub fn picker_len(&self) -> usize {
+        match &self.picker {
+            Some(Picker::Bookmarks { query, .. }) => {
+                self.bookmarks.filter(query).len()
+            }
+            Some(Picker::History { query, .. }) => self
+                .history
+                .search(query, history::current_unix_secs())
+                .len(),
+            None => 0,
+        }
+    }
+
+    pub fn move_picker_selection(&mut self, delta: isize) {
+        let len = self.picker_len();
+        if len == 0 {
+            return;
+        }
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let next = (picker.selected() as isize + delta)
+            .clamp(0, len as isize - 1) as usize;
+        picker.set_selected(next);
+        self.picker_scroll_to_selected = true;
+    }
+
+    pub fn set_picker_selected(&mut self, index: usize) {
+        let len = self.picker_len();
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        picker.set_selected(index.min(len.saturating_sub(1)));
+    }
+
+    fn clamp_picker_selected(&mut self) {
+        let len = self.picker_len();
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let selected = picker.selected();
+        picker.set_selected(selected.min(len.saturating_sub(1)));
+    }
+
+    pub fn remove_bookmark(&mut self, path: &Path) {
+        if self.bookmarks.remove(path) {
+            self.save_bookmarks();
+            self.clamp_picker_selected();
+            self.picker_focus = true;
+            self.set_status("已移除书签");
+        }
+    }
+
+    pub fn commit_picker(&mut self) {
+        let Some(picker) = self.picker.clone() else {
+            return;
+        };
+        let path = match &picker {
+            Picker::Bookmarks { query, selected } => self
+                .bookmarks
+                .filter(query)
+                .get(*selected)
+                .map(|bookmark| bookmark.path.clone()),
+            Picker::History { query, selected } => self
+                .history
+                .search(query, history::current_unix_secs())
+                .get(*selected)
+                .map(|entry| entry.path.clone()),
+        };
+        self.picker = None;
+        self.picker_focus = false;
+        self.picker_scroll_to_selected = false;
+        let Some(path) = path else {
+            return;
+        };
+        if !path.is_dir() {
+            self.set_error(format!("目录不存在: {}", path.display()));
+            return;
+        }
+        self.jump_to(path);
+    }
+
     pub fn reload(&mut self) {
         let target = self.selected_entry().map(|entry| entry.path.clone());
         self.reload_to(target);
@@ -198,18 +578,20 @@ impl App {
         self.next_dir_req_id = self.next_dir_req_id.wrapping_add(1);
         let req_id = self.next_dir_req_id;
         let tab_index = self.active_tab;
-        let path = match self.tabs.get_mut(tab_index) {
+        let show_hidden = self.show_hidden;
+        let (tab_id, path) = match self.tabs.get_mut(tab_index) {
             Some(tab) => {
                 tab.pending_select_path = target;
                 tab.loading = true;
+                tab.loaded_show_hidden = Some(show_hidden);
                 tab.dir_req_id = req_id;
-                tab.cwd.clone()
+                (tab.id, tab.cwd.clone())
             }
             None => return,
         };
         self.dir_worker.submit(DirRequest {
             req_id,
-            tab_index,
+            tab_id,
             path: path.clone(),
             show_hidden: self.show_hidden,
             target: DirTarget::Current,
@@ -234,8 +616,8 @@ impl App {
         };
         self.next_dir_req_id = self.next_dir_req_id.wrapping_add(1);
         let req_id = self.next_dir_req_id;
-        let tab_index = self.active_tab;
         let tab = self.active_tab_mut();
+        let tab_id = tab.id;
         if tab.parent_cwd.as_deref() != Some(parent.as_path()) {
             tab.parent_entries.clear();
             tab.parent_cwd = Some(parent.clone());
@@ -244,7 +626,7 @@ impl App {
         tab.parent_req_id = req_id;
         self.dir_worker.submit(DirRequest {
             req_id,
-            tab_index,
+            tab_id,
             path: parent,
             show_hidden: self.show_hidden,
             target: DirTarget::Parent,
@@ -347,40 +729,40 @@ impl App {
     }
 
     pub(crate) fn handle_dir_response(&mut self, response: DirResponse) {
-        let tab_index = response.tab_index;
-        let outcome = match self.tabs.get_mut(tab_index) {
-            Some(tab) => {
-                if response.target == DirTarget::Parent {
-                    if tab.parent_req_id != response.req_id
-                        || tab.parent_cwd.as_deref()
-                            != Some(response.path.as_path())
-                    {
-                        return;
-                    }
-                    tab.parent_loading = false;
-                    match response.result {
-                        Ok(entries) => tab.parent_entries = entries,
-                        Err(_) => tab.parent_entries.clear(),
-                    }
-                    return;
+        let Some((tab_index, tab)) = self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .find(|(_, tab)| tab.id == response.tab_id)
+        else {
+            return;
+        };
+        let outcome = if response.target == DirTarget::Parent {
+            if tab.parent_req_id != response.req_id
+                || tab.parent_cwd.as_deref() != Some(response.path.as_path())
+            {
+                return;
+            }
+            tab.parent_loading = false;
+            match response.result {
+                Ok(entries) => tab.parent_entries = entries,
+                Err(_) => tab.parent_entries.clear(),
+            }
+            return;
+        } else {
+            if tab.dir_req_id != response.req_id || tab.cwd != response.path {
+                return;
+            }
+            match response.result {
+                Ok(entries) => {
+                    tab.apply_entries(entries, None);
+                    Ok(())
                 }
-                if tab.dir_req_id != response.req_id
-                    || tab.cwd != response.path
-                {
-                    return;
-                }
-                match response.result {
-                    Ok(entries) => {
-                        tab.apply_entries(entries, None);
-                        Ok(())
-                    }
-                    Err(err) => {
-                        tab.apply_entries(Vec::new(), None);
-                        Err(err)
-                    }
+                Err(err) => {
+                    tab.apply_entries(Vec::new(), None);
+                    Err(err)
                 }
             }
-            None => return,
         };
         if tab_index != self.active_tab {
             return;
@@ -498,7 +880,7 @@ impl App {
         tab.selected = 0;
         tab.filter = None;
         tab.scroll_to = None;
-        tab.scroll_offset = None;
+        tab.scroll_offset = Some(0.0);
         tab.clear_marks();
     }
 
@@ -507,8 +889,10 @@ impl App {
             return;
         };
         if entry.is_dir() {
+            let target = entry.path.clone();
             self.prepare_navigation(entry.path);
             self.reload_to(None);
+            self.record_history_visit(&target);
         } else if let Err(err) = fs_util::open_with_default(&entry.path) {
             self.set_error(format!("无法打开文件: {err}"));
         }
@@ -520,14 +904,17 @@ impl App {
         };
         let parent = parent.to_path_buf();
         let came_from = self.active_tab().cwd.clone();
-        self.prepare_navigation(parent);
+        self.prepare_navigation(parent.clone());
         self.reload_to(Some(came_from));
+        self.record_history_visit(&parent);
     }
 
     pub fn jump_to(&mut self, path: PathBuf) {
         if path.is_dir() {
+            let target = path.clone();
             self.prepare_navigation(path);
             self.reload_to(None);
+            self.record_history_visit(&target);
         }
     }
 
@@ -992,6 +1379,43 @@ impl App {
             Action::ClearScrollTo => {
                 self.active_tab_mut().scroll_to = None;
             }
+            Action::NewTab => {
+                let cwd = self.active_tab().cwd.clone();
+                self.new_tab(cwd);
+            }
+            Action::CloseTab => {
+                let index = self.active_tab;
+                self.close_tab(index);
+            }
+            Action::CloseTabAt(index) => self.close_tab(index),
+            Action::ReopenTab => self.reopen_tab(),
+            Action::NextTab => self.next_tab(),
+            Action::PrevTab => self.prev_tab(),
+            Action::SwitchTab(index) => self.switch_tab(index),
+            Action::ToggleTheme => self.toggle_theme(),
+            Action::OpenBookmarks => self.open_bookmarks(),
+            Action::ToggleBookmark => self.toggle_bookmark(),
+            Action::OpenHistory => self.open_history(),
+            Action::ClosePicker => self.close_picker(),
+            Action::UpdatePickerQuery(query) => {
+                self.update_picker_query(query);
+            }
+            Action::MovePickerSelection(delta) => {
+                self.move_picker_selection(delta);
+            }
+            Action::SetPickerSelected(index) => {
+                self.set_picker_selected(index);
+            }
+            Action::CommitPicker => self.commit_picker(),
+            Action::RemoveBookmark(path) => {
+                self.remove_bookmark(&path);
+            }
+            Action::SetPickerFocus(focus) => {
+                self.picker_focus = focus;
+            }
+            Action::ClearPickerScroll => {
+                self.picker_scroll_to_selected = false;
+            }
         }
     }
 }
@@ -1390,11 +1814,12 @@ mod tests {
         wait_for_file_op(&mut app);
         assert!(app.status_error);
         assert!(app.status.starts_with("粘贴失败:"));
+        let tab_id = app.active_tab().id;
         let req_id = app.active_tab().dir_req_id;
         let path = app.active_tab().cwd.clone();
         app.handle_dir_response(DirResponse {
             req_id,
-            tab_index: 0,
+            tab_id,
             path,
             target: DirTarget::Current,
             result: Ok(Vec::new()),
@@ -1647,6 +2072,7 @@ mod tests {
         fs::create_dir_all(&child).unwrap();
         let mut app = App::with_cwd(child);
         app.dispatch(Action::ToggleThreePane);
+        let tab_id = app.active_tab().id;
         let current_id = app.active_tab().parent_req_id;
         let stale_id = current_id - 1;
         let parent_path = app.active_tab().parent_cwd.clone().unwrap();
@@ -1660,7 +2086,7 @@ mod tests {
         };
         app.handle_dir_response(DirResponse {
             req_id: stale_id,
-            tab_index: 0,
+            tab_id,
             path: parent_path.clone(),
             target: DirTarget::Parent,
             result: Ok(vec![junk]),
@@ -1671,7 +2097,7 @@ mod tests {
         let fresh_path = parent_path.join("fresh");
         app.handle_dir_response(DirResponse {
             req_id: current_id,
-            tab_index: 0,
+            tab_id,
             path: parent_path,
             target: DirTarget::Parent,
             result: Ok(vec![Entry {
@@ -1687,5 +2113,283 @@ mod tests {
         assert!(!tab.parent_loading);
         assert_eq!(tab.parent_entries.len(), 1);
         assert_eq!(tab.parent_entries[0].name, "fresh");
+    }
+
+    #[test]
+    fn new_switch_close_and_reopen_tabs_preserve_independent_state() {
+        let (_tmp, mut app) = app_with_files(4);
+        let first_cwd = app.active_tab().cwd.clone();
+        let marked_path = app.active_tab().entries[0].path.clone();
+        {
+            let tab = app.active_tab_mut();
+            tab.selected = 2;
+            tab.filter = Some("f".to_owned());
+            tab.scroll_offset = Some(12.0);
+            tab.marked.insert(marked_path.clone());
+        }
+        app.dispatch(Action::NewTab);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        app.active_tab_mut().selected = 1;
+
+        app.dispatch(Action::SwitchTab(0));
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab().selected, 2);
+        assert_eq!(app.active_tab().filter.as_deref(), Some("f"));
+        assert_eq!(app.active_tab().scroll_offset, Some(12.0));
+        assert!(app.active_tab().marked.contains(&marked_path));
+
+        app.dispatch(Action::SwitchTab(1));
+        assert_eq!(app.active_tab().selected, 1);
+        app.dispatch(Action::SwitchTab(99));
+        assert_eq!(app.active_tab, 1);
+        app.dispatch(Action::NextTab);
+        assert_eq!(app.active_tab, 0);
+        app.dispatch(Action::PrevTab);
+        assert_eq!(app.active_tab, 1);
+
+        app.dispatch(Action::CloseTab);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.closed_tabs.len(), 1);
+        assert_eq!(app.closed_tabs[0], first_cwd);
+
+        app.dispatch(Action::CloseTab);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.status.contains("已是最后一个标签页"));
+
+        app.dispatch(Action::ReopenTab);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab().cwd, first_cwd);
+        assert!(app.closed_tabs.is_empty());
+    }
+
+    #[test]
+    fn close_tab_at_and_reopen_missing_directory_reports_error() {
+        let tmp = TempDir::new();
+        let gone = tmp.path().join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        app.new_tab(gone.clone());
+        assert_eq!(app.active_tab, 1);
+        app.dispatch(Action::CloseTabAt(1));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.closed_tabs, vec![gone.clone()]);
+        fs::remove_dir_all(&gone).unwrap();
+        app.dispatch(Action::ReopenTab);
+        assert!(app.status_error);
+        assert!(app.status.contains("不存在"));
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.closed_tabs.is_empty());
+    }
+
+    #[test]
+    fn closed_tabs_are_capped_at_twenty() {
+        let tmp = TempDir::new();
+        for i in 0..25 {
+            fs::create_dir_all(tmp.path().join(format!("d{i:02}"))).unwrap();
+        }
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        for i in 0..25 {
+            app.new_tab(tmp.path().join(format!("d{i:02}")));
+            let index = app.active_tab;
+            app.close_tab(index);
+        }
+        assert_eq!(app.closed_tabs.len(), MAX_CLOSED_TABS);
+        assert_eq!(app.closed_tabs.last().unwrap(), &tmp.path().join("d24"));
+    }
+
+    #[test]
+    fn toggle_theme_switches_between_dark_and_light() {
+        let (_tmp, mut app) = app_with_files(1);
+        assert_eq!(app.config.theme, ThemeMode::Dark);
+        app.dispatch(Action::ToggleTheme);
+        assert_eq!(app.config.theme, ThemeMode::Light);
+        assert!(app.status.contains("亮色"));
+        app.dispatch(Action::ToggleTheme);
+        assert_eq!(app.config.theme, ThemeMode::Dark);
+        assert!(app.status.contains("暗色"));
+    }
+
+    #[test]
+    fn toggle_bookmark_adds_removes_and_persists_to_temp_dir() {
+        let tmp = TempDir::new();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut app = App::with_storage(work.clone(), Some(data_dir.clone()));
+        app.dispatch(Action::ToggleBookmark);
+        assert_eq!(app.bookmarks.bookmarks.len(), 1);
+        assert_eq!(app.bookmarks.bookmarks[0].path, work);
+        assert!(data_dir.join("bookmarks.toml").exists());
+        assert!(app.status.contains("已添加书签"));
+        let saved = BookmarkStore::load(&data_dir.join("bookmarks.toml"));
+        assert_eq!(saved.bookmarks.len(), 1);
+
+        app.dispatch(Action::ToggleBookmark);
+        assert!(app.bookmarks.bookmarks.is_empty());
+        assert!(app.status.contains("已移除书签"));
+        let saved = BookmarkStore::load(&data_dir.join("bookmarks.toml"));
+        assert!(saved.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn bookmark_picker_filters_jumps_and_removes() {
+        let tmp = TempDir::new();
+        let data_dir = tmp.path().join("data");
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("target-dir");
+        let other = tmp.path().join("other-dir");
+        for dir in [&root, &target, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut app = App::with_storage(root.clone(), Some(data_dir));
+        app.bookmarks.add(&target);
+        app.bookmarks.add(&other);
+        app.dispatch(Action::OpenBookmarks);
+        assert!(matches!(app.picker, Some(Picker::Bookmarks { .. })));
+        app.dispatch(Action::UpdatePickerQuery("target".to_owned()));
+        assert_eq!(app.picker_len(), 1);
+        app.dispatch(Action::CommitPicker);
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, target);
+
+        app.dispatch(Action::OpenBookmarks);
+        app.dispatch(Action::UpdatePickerQuery("other".to_owned()));
+        app.dispatch(Action::RemoveBookmark(other.clone()));
+        assert!(
+            app.bookmarks
+                .bookmarks
+                .iter()
+                .all(|bookmark| bookmark.path != other)
+        );
+        assert_eq!(app.picker_len(), 0);
+        app.dispatch(Action::ClosePicker);
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn history_picker_jumps_to_recorded_directory_and_errors_if_missing() {
+        let tmp = TempDir::new();
+        let data_dir = tmp.path().join("data");
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("history-target");
+        for dir in [&root, &target] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut app = App::with_storage(root.clone(), Some(data_dir.clone()));
+        app.jump_to(target.clone());
+        assert_eq!(app.active_tab().cwd, target);
+        assert!(
+            app.history
+                .entries
+                .iter()
+                .any(|entry| entry.path == target)
+        );
+        assert!(data_dir.join("history.toml").exists());
+        app.jump_to(root.clone());
+        assert_eq!(app.active_tab().cwd, root);
+
+        app.dispatch(Action::OpenHistory);
+        app.dispatch(Action::UpdatePickerQuery("history-target".to_owned()));
+        assert_eq!(app.picker_len(), 1);
+        app.dispatch(Action::CommitPicker);
+        assert_eq!(app.active_tab().cwd, target);
+
+        fs::remove_dir_all(&target).unwrap();
+        app.dispatch(Action::OpenBookmarks);
+        app.bookmarks.add(&target);
+        app.dispatch(Action::UpdatePickerQuery("history-target".to_owned()));
+        app.dispatch(Action::CommitPicker);
+        assert!(app.status_error);
+        assert!(app.status.contains("目录不存在"));
+        assert_eq!(app.active_tab().cwd, target);
+    }
+
+    #[test]
+    fn picker_selection_moves_and_clamps() {
+        let tmp = TempDir::new();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let mut app = App::with_cwd(root.clone());
+        for name in ["alpha", "alphabet", "alpine"] {
+            fs::create_dir_all(tmp.path().join(name)).unwrap();
+            app.bookmarks.add(&tmp.path().join(name));
+        }
+        app.dispatch(Action::OpenBookmarks);
+        app.dispatch(Action::UpdatePickerQuery("alp".to_owned()));
+        assert_eq!(app.picker_len(), 3);
+        app.dispatch(Action::MovePickerSelection(1));
+        app.dispatch(Action::MovePickerSelection(1));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 2);
+        app.dispatch(Action::MovePickerSelection(5));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 2);
+        app.dispatch(Action::MovePickerSelection(-5));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 0);
+        app.dispatch(Action::UpdatePickerQuery("alpine".to_owned()));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 0);
+        app.dispatch(Action::SetPickerSelected(99));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 0);
+    }
+
+    #[test]
+    fn closing_earlier_tab_does_not_drop_inflight_dir_response() {
+        let tmp = TempDir::new();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_b = dir_b.join("hello.txt");
+        fs::write(&file_b, b"hi").unwrap();
+
+        let mut app = App::with_cwd(dir_a);
+        app.new_tab(dir_b.clone());
+        assert_eq!(app.active_tab, 1);
+        let tab_b_id = app.tabs[1].id;
+        let req_id = app.tabs[1].dir_req_id;
+        assert!(app.tabs[1].loading);
+
+        // Close tab 0 before tab 1's directory response arrives.
+        app.dispatch(Action::CloseTabAt(0));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab().cwd, dir_b);
+
+        // Response carries tab_b's stable tab_id and lands cleanly even after index shifted.
+        app.handle_dir_response(DirResponse {
+            req_id,
+            tab_id: tab_b_id,
+            path: dir_b,
+            target: DirTarget::Current,
+            result: Ok(vec![Entry {
+                name: "hello.txt".to_owned(),
+                path: file_b,
+                kind: fs_util::Kind::File,
+                size: 2,
+                modified: None,
+                hidden: false,
+            }]),
+        });
+        assert!(!app.active_tab().loading);
+        assert_eq!(app.active_tab().entries.len(), 1);
+        assert_eq!(app.active_tab().entries[0].name, "hello.txt");
+    }
+
+    #[test]
+    fn switching_tab_after_toggle_hidden_reloads_stale_tab() {
+        let (_tmp, mut app) = app_with_files(2);
+        app.dispatch(Action::NewTab);
+        assert_eq!(app.active_tab, 1);
+        app.tabs[0].loading = false;
+
+        app.dispatch(Action::ToggleHidden);
+        assert!(app.show_hidden);
+        assert_eq!(app.tabs[1].loaded_show_hidden, Some(true));
+        assert_eq!(app.tabs[0].loaded_show_hidden, Some(false));
+
+        app.dispatch(Action::SwitchTab(0));
+        assert!(app.tabs[0].loading);
+        assert_eq!(app.tabs[0].loaded_show_hidden, Some(true));
     }
 }

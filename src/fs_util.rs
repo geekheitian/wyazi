@@ -36,6 +36,37 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn config_dir() -> PathBuf {
+    home()
+        .join("Library")
+        .join("Application Support")
+        .join("wyazi")
+}
+
+#[cfg(windows)]
+pub fn config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("wyazi");
+    }
+    home().join(".config").join("wyazi")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("wyazi");
+    }
+    home().join(".config").join("wyazi")
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn config_dir() -> PathBuf {
+    home().join(".config").join("wyazi")
+}
+
 #[cfg(windows)]
 pub fn drives() -> Vec<PathBuf> {
     let mut out = Vec::new();

@@ -1,9 +1,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs_util::Entry;
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Tab {
+    pub id: u64,
     pub cwd: PathBuf,
     pub entries: Vec<Entry>,
     /// Indices into `entries`, after filtering.
@@ -13,6 +17,7 @@ pub struct Tab {
     pub scroll_to: Option<usize>,
     pub scroll_offset: Option<f32>,
     pub loading: bool,
+    pub loaded_show_hidden: Option<bool>,
     pub dir_req_id: u64,
     pub pending_select_path: Option<PathBuf>,
     pub parent_cwd: Option<PathBuf>,
@@ -29,6 +34,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             cwd,
             entries: Vec::new(),
             visible: Vec::new(),
@@ -37,6 +43,7 @@ impl Tab {
             scroll_to: None,
             scroll_offset: None,
             loading: false,
+            loaded_show_hidden: None,
             dir_req_id: 0,
             pending_select_path: None,
             parent_cwd: None,
@@ -47,6 +54,13 @@ impl Tab {
             visual_anchor: None,
             visual_base: HashSet::new(),
         }
+    }
+
+    pub fn title(&self) -> String {
+        self.cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.cwd.display().to_string())
     }
 
     pub fn recompute_visible(&mut self) {

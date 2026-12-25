@@ -1,14 +1,71 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use egui::{Key, Modifiers};
 
 use crate::action::Action;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeySpec {
+    pub key: Key,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl KeySpec {
+    fn matches(&self, key: Key, modifiers: Modifiers) -> bool {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        self.key == key
+            && self.ctrl == ctrl
+            && self.shift == modifiers.shift
+            && self.alt == modifiers.alt
+    }
+
+    #[cfg(test)]
+    pub fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            alt: self.alt,
+            ctrl: self.ctrl,
+            shift: self.shift,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+}
+
 pub struct Keymap {
     pending_g: bool,
+    overrides: Vec<(KeySpec, Action)>,
+    overridden: BTreeSet<String>,
 }
 
 impl Keymap {
     pub fn new() -> Self {
-        Self { pending_g: false }
+        Self {
+            pending_g: false,
+            overrides: Vec::new(),
+            overridden: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_keys(keys: &BTreeMap<String, String>) -> Self {
+        let mut map = Self::new();
+        for (name, spec) in keys {
+            let Some(action) = action_from_name(name) else {
+                continue;
+            };
+            let Some(parsed) = parse_key_spec(spec) else {
+                continue;
+            };
+            let canonical = action_name(&action).unwrap_or(name.as_str());
+            map.overridden.insert(canonical.to_owned());
+            map.overrides.push((parsed, action));
+        }
+        map
+    }
+
+    fn is_overridden(&self, name: &str) -> bool {
+        self.overridden.contains(name)
     }
 
     pub fn resolve(
@@ -20,9 +77,54 @@ impl Keymap {
         let ctrl = modifiers.ctrl || modifiers.command;
         let plain = !modifiers.ctrl && !modifiers.command && !modifiers.alt;
         let unmodified = plain && !modifiers.shift;
+        let was_pending_g = self.pending_g;
         if key != Key::G || !plain {
             self.pending_g = false;
         }
+
+        if was_pending_g
+            && unmodified
+            && key == Key::T
+            && !self.is_overridden("next_tab")
+        {
+            self.pending_g = false;
+            return Some(Action::NextTab);
+        }
+        if was_pending_g
+            && plain
+            && modifiers.shift
+            && key == Key::T
+            && !self.is_overridden("prev_tab")
+        {
+            self.pending_g = false;
+            return Some(Action::PrevTab);
+        }
+
+        for (spec, action) in &self.overrides {
+            if spec.matches(key, modifiers) {
+                self.pending_g = false;
+                return Some(action.clone());
+            }
+        }
+
+        let action = self.resolve_default(key, modifiers, ctrl, plain, unmodified, page_step)?;
+        if let Some(name) = action_name(&action)
+            && self.is_overridden(name)
+        {
+            return None;
+        }
+        Some(action)
+    }
+
+    fn resolve_default(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctrl: bool,
+        plain: bool,
+        unmodified: bool,
+        page_step: isize,
+    ) -> Option<Action> {
         match key {
             Key::J if unmodified => Some(Action::MoveSel(1)),
             Key::ArrowDown if plain => Some(Action::MoveSel(1)),
@@ -78,6 +180,34 @@ impl Keymap {
             Key::Backslash if plain => Some(Action::ToggleThreePane),
             Key::Slash if plain => Some(Action::OpenFilter),
             Key::Escape if plain => Some(Action::CloseFilterClear),
+            Key::T if unmodified => Some(Action::NewTab),
+            Key::T if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::NewTab)
+            }
+            Key::W if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::CloseTab)
+            }
+            Key::T if ctrl && modifiers.shift && !modifiers.alt => {
+                Some(Action::ReopenTab)
+            }
+            Key::Tab if ctrl && !modifiers.shift && !modifiers.alt => {
+                Some(Action::NextTab)
+            }
+            Key::Tab if ctrl && modifiers.shift && !modifiers.alt => {
+                Some(Action::PrevTab)
+            }
+            Key::Num1 if ctrl && !modifiers.alt => Some(Action::SwitchTab(0)),
+            Key::Num2 if ctrl && !modifiers.alt => Some(Action::SwitchTab(1)),
+            Key::Num3 if ctrl && !modifiers.alt => Some(Action::SwitchTab(2)),
+            Key::Num4 if ctrl && !modifiers.alt => Some(Action::SwitchTab(3)),
+            Key::Num5 if ctrl && !modifiers.alt => Some(Action::SwitchTab(4)),
+            Key::Num6 if ctrl && !modifiers.alt => Some(Action::SwitchTab(5)),
+            Key::Num7 if ctrl && !modifiers.alt => Some(Action::SwitchTab(6)),
+            Key::Num8 if ctrl && !modifiers.alt => Some(Action::SwitchTab(7)),
+            Key::Num9 if ctrl && !modifiers.alt => Some(Action::SwitchTab(8)),
+            Key::B if unmodified => Some(Action::OpenBookmarks),
+            Key::B if plain && modifiers.shift => Some(Action::ToggleBookmark),
+            Key::Z if unmodified => Some(Action::OpenHistory),
             _ => None,
         }
     }
@@ -86,6 +216,217 @@ impl Keymap {
     pub fn pending_g(&self) -> bool {
         self.pending_g
     }
+}
+
+pub fn action_from_name(name: &str) -> Option<Action> {
+    Some(match name {
+        "move_down" => Action::MoveSel(1),
+        "move_up" => Action::MoveSel(-1),
+        "go_parent" => Action::GoParent,
+        "enter_selected" => Action::EnterSelected,
+        "top" => Action::MoveTo(0),
+        "bottom" => Action::MoveTo(usize::MAX),
+        "reload" => Action::Reload,
+        "toggle_hidden" => Action::ToggleHidden,
+        "toggle_three_pane" => Action::ToggleThreePane,
+        "toggle_mark" => Action::ToggleMark,
+        "toggle_visual_select" => Action::ToggleVisualSelect,
+        "select_all" => Action::SelectAll,
+        "yank" => Action::Yank { cut: false },
+        "cut" => Action::Yank { cut: true },
+        "paste" => Action::Paste,
+        "request_delete" => Action::RequestDelete,
+        "start_rename" => Action::StartRename,
+        "start_new_file" => Action::StartNew { dir: false },
+        "start_new_dir" => Action::StartNew { dir: true },
+        "copy_path" => Action::CopyPath { name_only: false },
+        "copy_name" => Action::CopyPath { name_only: true },
+        "open_terminal" => Action::OpenTerminal(None),
+        "reveal_in_system" => Action::RevealInSystem(None),
+        "open_filter" => Action::OpenFilter,
+        "escape" => Action::CloseFilterClear,
+        "new_tab" => Action::NewTab,
+        "close_tab" => Action::CloseTab,
+        "reopen_tab" => Action::ReopenTab,
+        "next_tab" => Action::NextTab,
+        "prev_tab" => Action::PrevTab,
+        "toggle_theme" => Action::ToggleTheme,
+        "open_bookmarks" => Action::OpenBookmarks,
+        "toggle_bookmark" => Action::ToggleBookmark,
+        "open_history" => Action::OpenHistory,
+        _ => return None,
+    })
+}
+
+pub fn action_name(action: &Action) -> Option<&'static str> {
+    Some(match action {
+        Action::MoveSel(1) => "move_down",
+        Action::MoveSel(-1) => "move_up",
+        Action::GoParent => "go_parent",
+        Action::EnterSelected => "enter_selected",
+        Action::MoveTo(0) => "top",
+        Action::MoveTo(usize::MAX) => "bottom",
+        Action::Reload => "reload",
+        Action::ToggleHidden => "toggle_hidden",
+        Action::ToggleThreePane => "toggle_three_pane",
+        Action::ToggleMark => "toggle_mark",
+        Action::ToggleVisualSelect => "toggle_visual_select",
+        Action::SelectAll => "select_all",
+        Action::Yank { cut: false } => "yank",
+        Action::Yank { cut: true } => "cut",
+        Action::Paste => "paste",
+        Action::RequestDelete => "request_delete",
+        Action::StartRename => "start_rename",
+        Action::StartNew { dir: false } => "start_new_file",
+        Action::StartNew { dir: true } => "start_new_dir",
+        Action::CopyPath { name_only: false } => "copy_path",
+        Action::CopyPath { name_only: true } => "copy_name",
+        Action::OpenTerminal(None) => "open_terminal",
+        Action::RevealInSystem(None) => "reveal_in_system",
+        Action::OpenFilter => "open_filter",
+        Action::CloseFilterClear => "escape",
+        Action::NewTab => "new_tab",
+        Action::CloseTab => "close_tab",
+        Action::ReopenTab => "reopen_tab",
+        Action::NextTab => "next_tab",
+        Action::PrevTab => "prev_tab",
+        Action::ToggleTheme => "toggle_theme",
+        Action::OpenBookmarks => "open_bookmarks",
+        Action::ToggleBookmark => "toggle_bookmark",
+        Action::OpenHistory => "open_history",
+        _ => return None,
+    })
+}
+
+pub fn parse_key_spec(spec: &str) -> Option<KeySpec> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let key_part = *parts.last()?;
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    for modifier in &parts[..parts.len() - 1] {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "opt" | "option" => alt = true,
+            _ => return None,
+        }
+    }
+    let (key, implied_shift) = parse_key_name(key_part)?;
+    Some(KeySpec {
+        key,
+        ctrl,
+        shift: shift || implied_shift,
+        alt,
+    })
+}
+
+fn parse_key_name(name: &str) -> Option<(Key, bool)> {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() == 1 {
+        let ch = chars[0];
+        if ch.is_ascii_alphabetic() {
+            return Some((
+                letter_key(ch.to_ascii_uppercase())?,
+                ch.is_ascii_uppercase(),
+            ));
+        }
+        if ch.is_ascii_digit() {
+            return Some((digit_key(ch)?, false));
+        }
+        let key = match ch {
+            '\\' => Key::Backslash,
+            '/' => Key::Slash,
+            '.' => Key::Period,
+            ',' => Key::Comma,
+            ';' => Key::Semicolon,
+            '\'' => Key::Quote,
+            '-' => Key::Minus,
+            '=' => Key::Equals,
+            '[' => Key::OpenBracket,
+            ']' => Key::CloseBracket,
+            '`' => Key::Backtick,
+            _ => return None,
+        };
+        return Some((key, false));
+    }
+    let key = match name.to_ascii_lowercase().as_str() {
+        "space" => Key::Space,
+        "enter" | "return" => Key::Enter,
+        "esc" | "escape" => Key::Escape,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "up" | "arrowup" => Key::ArrowUp,
+        "down" | "arrowdown" => Key::ArrowDown,
+        "left" | "arrowleft" => Key::ArrowLeft,
+        "right" | "arrowright" => Key::ArrowRight,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "backslash" => Key::Backslash,
+        "slash" => Key::Slash,
+        "period" => Key::Period,
+        "delete" => Key::Delete,
+        "insert" => Key::Insert,
+        _ => return None,
+    };
+    Some((key, false))
+}
+
+fn letter_key(upper: char) -> Option<Key> {
+    Some(match upper {
+        'A' => Key::A,
+        'B' => Key::B,
+        'C' => Key::C,
+        'D' => Key::D,
+        'E' => Key::E,
+        'F' => Key::F,
+        'G' => Key::G,
+        'H' => Key::H,
+        'I' => Key::I,
+        'J' => Key::J,
+        'K' => Key::K,
+        'L' => Key::L,
+        'M' => Key::M,
+        'N' => Key::N,
+        'O' => Key::O,
+        'P' => Key::P,
+        'Q' => Key::Q,
+        'R' => Key::R,
+        'S' => Key::S,
+        'T' => Key::T,
+        'U' => Key::U,
+        'V' => Key::V,
+        'W' => Key::W,
+        'X' => Key::X,
+        'Y' => Key::Y,
+        'Z' => Key::Z,
+        _ => return None,
+    })
+}
+
+fn digit_key(ch: char) -> Option<Key> {
+    Some(match ch {
+        '0' => Key::Num0,
+        '1' => Key::Num1,
+        '2' => Key::Num2,
+        '3' => Key::Num3,
+        '4' => Key::Num4,
+        '5' => Key::Num5,
+        '6' => Key::Num6,
+        '7' => Key::Num7,
+        '8' => Key::Num8,
+        '9' => Key::Num9,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -201,7 +542,7 @@ mod tests {
             map.resolve(Key::E, Modifiers::SHIFT, 5),
             Some(Action::RevealInSystem(None))
         );
-        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), None);
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), Some(Action::NewTab));
         assert_eq!(map.resolve(Key::E, Modifiers::NONE, 5), None);
     }
 
@@ -213,5 +554,121 @@ mod tests {
         assert_eq!(map.resolve(Key::Escape, Modifiers::NONE, 5), Some(Action::CloseFilterClear));
         assert_eq!(map.resolve(Key::Enter, Modifiers::NONE, 5), Some(Action::EnterSelected));
         assert_eq!(map.resolve(Key::R, Modifiers::COMMAND, 5), Some(Action::Reload));
+    }
+
+    #[test]
+    fn tab_shortcuts_new_close_reopen_and_cycle() {
+        let mut map = Keymap::new();
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), Some(Action::NewTab));
+        assert_eq!(map.resolve(Key::T, Modifiers::CTRL, 5), Some(Action::NewTab));
+        assert_eq!(map.resolve(Key::T, Modifiers::COMMAND, 5), Some(Action::NewTab));
+        assert_eq!(map.resolve(Key::W, Modifiers::CTRL, 5), Some(Action::CloseTab));
+        assert_eq!(map.resolve(Key::W, Modifiers::COMMAND, 5), Some(Action::CloseTab));
+        assert_eq!(
+            map.resolve(Key::T, Modifiers::CTRL | Modifiers::SHIFT, 5),
+            Some(Action::ReopenTab)
+        );
+        assert_eq!(
+            map.resolve(Key::Tab, Modifiers::CTRL, 5),
+            Some(Action::NextTab)
+        );
+        assert_eq!(
+            map.resolve(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT, 5),
+            Some(Action::PrevTab)
+        );
+    }
+
+    #[test]
+    fn gt_and_g_shift_t_switch_tabs_and_clear_pending_g() {
+        let mut map = Keymap::new();
+        assert_eq!(map.resolve(Key::G, Modifiers::NONE, 5), None);
+        assert!(map.pending_g());
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), Some(Action::NextTab));
+        assert!(!map.pending_g());
+
+        assert_eq!(map.resolve(Key::G, Modifiers::NONE, 5), None);
+        assert!(map.pending_g());
+        assert_eq!(map.resolve(Key::T, Modifiers::SHIFT, 5), Some(Action::PrevTab));
+        assert!(!map.pending_g());
+
+        assert_eq!(map.resolve(Key::G, Modifiers::NONE, 5), None);
+        assert!(map.pending_g());
+        assert_eq!(map.resolve(Key::J, Modifiers::NONE, 5), Some(Action::MoveSel(1)));
+        assert!(!map.pending_g());
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), Some(Action::NewTab));
+    }
+
+    #[test]
+    fn ctrl_digits_switch_tabs() {
+        let mut map = Keymap::new();
+        assert_eq!(map.resolve(Key::Num1, Modifiers::CTRL, 5), Some(Action::SwitchTab(0)));
+        assert_eq!(map.resolve(Key::Num2, Modifiers::COMMAND, 5), Some(Action::SwitchTab(1)));
+        assert_eq!(map.resolve(Key::Num9, Modifiers::CTRL, 5), Some(Action::SwitchTab(8)));
+        assert_eq!(map.resolve(Key::Num5, Modifiers::NONE, 5), None);
+    }
+
+    #[test]
+    fn bookmarks_and_history_shortcuts() {
+        let mut map = Keymap::new();
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::NONE, 5),
+            Some(Action::OpenBookmarks)
+        );
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::SHIFT, 5),
+            Some(Action::ToggleBookmark)
+        );
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::CTRL, 5),
+            Some(Action::MoveSel(-20))
+        );
+        assert_eq!(
+            map.resolve(Key::Z, Modifiers::NONE, 5),
+            Some(Action::OpenHistory)
+        );
+    }
+
+    #[test]
+    fn config_keys_override_default_bindings() {
+        let mut keys = BTreeMap::new();
+        keys.insert("new_tab".to_owned(), "n".to_owned());
+        keys.insert("toggle_three_pane".to_owned(), "p".to_owned());
+        keys.insert("open_history".to_owned(), "Ctrl+h".to_owned());
+        keys.insert("open_bookmarks".to_owned(), "Shift+b".to_owned());
+        keys.insert("toggle_bookmark".to_owned(), "Alt+m".to_owned());
+        let mut map = Keymap::with_keys(&keys);
+
+        assert_eq!(map.resolve(Key::N, Modifiers::NONE, 5), Some(Action::NewTab));
+        assert_eq!(map.resolve(Key::T, Modifiers::NONE, 5), None);
+        assert_eq!(map.resolve(Key::T, Modifiers::CTRL, 5), None);
+
+        assert_eq!(
+            map.resolve(Key::P, Modifiers::NONE, 5),
+            Some(Action::ToggleThreePane)
+        );
+        assert_eq!(map.resolve(Key::Backslash, Modifiers::NONE, 5), None);
+
+        assert_eq!(
+            map.resolve(Key::H, Modifiers::CTRL, 5),
+            Some(Action::OpenHistory)
+        );
+        assert_eq!(map.resolve(Key::Z, Modifiers::NONE, 5), None);
+
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::SHIFT, 5),
+            Some(Action::OpenBookmarks)
+        );
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::NONE, 5),
+            None
+        );
+        assert_eq!(
+            map.resolve(Key::M, Modifiers::ALT, 5),
+            Some(Action::ToggleBookmark)
+        );
+        assert_eq!(
+            map.resolve(Key::B, Modifiers::SHIFT, 5),
+            Some(Action::OpenBookmarks)
+        );
     }
 }

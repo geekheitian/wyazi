@@ -2,11 +2,17 @@
 
 A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `egui`/`eframe`.
 
-## Features (MVP)
+## Features
 
 - Layout: breadcrumb + file list + preview pane, with a toggleable three-pane
   Miller columns mode (parent directory | current directory | preview) that
   falls back to two panes on narrow windows
+- Tabs: create, close, reopen, and switch between independent tabs (`t`,
+  `Ctrl/Cmd+t`, `Ctrl/Cmd+w`, `Ctrl/Cmd+Shift+t`, `gt`/`gT`, `Ctrl/Cmd+1..9`)
+- Bookmarks and directory history quick jump (`b`/`B`/`z`), with fuzzy search
+  over recent directories ranked by frecency
+- `wyazi.toml` configuration (key remapping, font size, hidden files,
+  three-pane default) and built-in dark/light themes with a top-bar toggle
 - Vim-style keyboard navigation
 - Async directory loading with debounced filesystem watching (auto-refresh)
 - Preview: syntax-highlighted text (UTF-8, GBK/GB18030, and UTF-16 with BOM),
@@ -47,9 +53,53 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `/` | filter, `Enter`/arrows leave the input, `Esc` to clear |
 | `Esc` | clear marks/range selection first, then filter/status |
 | `Ctrl+r` | refresh |
+| `t` / `Ctrl/Cmd+t` | new tab |
+| `Ctrl/Cmd+w` | close current tab |
+| `Ctrl/Cmd+Shift+t` | reopen closed tab |
+| `g t` / `g T` | next / previous tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab |
+| `Ctrl/Cmd+1..9` | switch to tab 1..9 |
+| `b` / `B` | open bookmarks / toggle bookmark for current directory |
+| `z` | directory history quick jump |
 
 Mouse: click to select, double-click to open, right-click for the built-in
 context menu.
+
+## Configuration
+
+`wyazi` reads an optional `wyazi.toml` at startup:
+
+```toml
+theme = "dark"        # "dark" or "light"
+font_size = 14.0      # clamped to 10.0..=24.0
+show_hidden = false
+three_pane = false
+
+[keys]
+new_tab = "t"
+close_tab = "Ctrl+w"
+reopen_tab = "Ctrl+Shift+t"
+next_tab = "Ctrl+Tab"
+prev_tab = "Ctrl+Shift+Tab"
+toggle_three_pane = "\\"
+open_history = "z"
+open_bookmarks = "b"
+toggle_bookmark = "B"
+```
+
+Key values support single keys such as `j`, `G`, `Space`, `\` and modifier
+combinations such as `Ctrl+r`, `Ctrl+Shift+t`, and `Alt+b` (`Ctrl` also maps
+to `Cmd` on macOS). Invalid key entries are ignored with a status-bar warning;
+a TOML syntax error falls back to the default configuration.
+
+Configuration file locations:
+
+- macOS: `~/Library/Application Support/wyazi/wyazi.toml`
+- Windows: `%APPDATA%\wyazi\wyazi.toml`
+- Linux: `$XDG_CONFIG_HOME/wyazi/wyazi.toml` (or `~/.config/wyazi/wyazi.toml`)
+
+Bookmarks and directory history are stored alongside it in `bookmarks.toml`
+and `history.toml`.
 
 ## Build
 
@@ -108,8 +158,6 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Tabs, bookmarks, and directory history quick jump (fuzzy search over recent dirs)
-- Themes and `wyazi.toml` config file
 - System file clipboard interop (Finder / Explorer)
 - Lightweight undo for rename and move operations
 - Archive browsing (zip/tar)

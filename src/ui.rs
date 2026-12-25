@@ -3,15 +3,26 @@ use std::path::{Path, PathBuf};
 use egui::{Align2, Color32, FontId, Key, Sense};
 
 use crate::action::Action;
-use crate::app::{App, Dialog};
+use crate::app::{App, Dialog, Picker};
+use crate::config::ThemeMode;
 use crate::fs_util::{self, Kind};
+use crate::history;
 use crate::preview::{
     DirPreviewItem, MAX_DIR_PREVIEW_ITEMS, MAX_DIR_SCAN, Preview,
 };
+use crate::theme::ThemePalette;
 
-const ROW_HEIGHT: f32 = 22.0;
 const META_WIDTH: f32 = 140.0;
 const THREE_PANE_MIN_WIDTH: f32 = 960.0;
+
+fn row_height_for(font_size: f32) -> f32 {
+    (font_size * 1.55).max(22.0)
+}
+
+fn picker_id() -> egui::Id {
+    #[allow(deprecated)]
+    egui::Id::new("wyazi-picker")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BreadcrumbSegment {
@@ -50,14 +61,23 @@ pub fn compute_edge_scroll_offset(
     current_offset: f32,
     view_height: f32,
     row_height: f32,
+    row_spacing: f32,
+    margin_top: f32,
+    margin_bottom: f32,
     target_row: usize,
 ) -> Option<f32> {
-    let target_top = target_row as f32 * row_height;
+    if view_height <= 0.0 {
+        return None;
+    }
+    let row_stride = row_height + row_spacing;
+    let target_top = margin_top + target_row as f32 * row_stride;
     let target_bottom = target_top + row_height;
-    if target_top < current_offset {
-        Some(target_top.max(0.0))
-    } else if target_bottom > current_offset + view_height {
-        Some((target_bottom - view_height).max(0.0))
+    let desired_top = (target_top - margin_top).max(0.0);
+    let desired_bottom = target_bottom + margin_bottom;
+    if desired_top < current_offset {
+        Some(desired_top)
+    } else if desired_bottom > current_offset + view_height {
+        Some((desired_bottom - view_height).max(0.0))
     } else {
         None
     }
@@ -79,22 +99,42 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     top_bar(app, ui, &mut actions);
     dispatch_actions(app, &mut actions, &ctx);
 
+    let palette = ThemePalette::for_mode(app.config.theme);
+    let font_size = app.config.font_size;
+    let row_height = row_height_for(font_size);
+
     app.tick_preview(&ctx);
 
-    status_bar(app, ui, &mut actions);
+    status_bar(app, ui, &mut actions, &palette);
     dispatch_actions(app, &mut actions, &ctx);
     let content_width = ui.available_width();
     if app.three_pane && content_width >= THREE_PANE_MIN_WIDTH {
-        parent_panel(app, ui, &mut actions);
+        parent_panel(
+            app,
+            ui,
+            &mut actions,
+            &palette,
+            font_size,
+            row_height,
+        );
         dispatch_actions(app, &mut actions, &ctx);
     }
-    preview_panel(app, ui, content_width);
-    file_list(app, ui, &mut actions);
+    preview_panel(
+        app,
+        ui,
+        content_width,
+        &palette,
+        font_size,
+        row_height,
+    );
+    file_list(app, ui, &mut actions, &palette, font_size, row_height);
     dispatch_actions(app, &mut actions, &ctx);
 
-    dialog_window(app, &ctx, &mut actions);
+    dialog_window(app, &ctx, &mut actions, &palette);
     dispatch_actions(app, &mut actions, &ctx);
     delete_confirm_window(app, &ctx, &mut actions);
+    dispatch_actions(app, &mut actions, &ctx);
+    picker_window(app, &ctx, &mut actions);
     dispatch_actions(app, &mut actions, &ctx);
 }
 
@@ -184,6 +224,47 @@ fn handle_input(
         return;
     }
 
+    if app.picker.is_some() {
+        let has_ime_event = events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)));
+        let ime = ime_composing || has_ime_event;
+        for event in &events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let ctrl = modifiers.ctrl || modifiers.command;
+            match key {
+                Key::Escape => actions.push(Action::ClosePicker),
+                Key::Enter if !ime => actions.push(Action::CommitPicker),
+                Key::ArrowDown if !ime => {
+                    actions.push(Action::MovePickerSelection(1));
+                }
+                Key::ArrowUp if !ime => {
+                    actions.push(Action::MovePickerSelection(-1));
+                }
+                Key::J | Key::N
+                    if !ime && ctrl && !modifiers.alt && !modifiers.shift =>
+                {
+                    actions.push(Action::MovePickerSelection(1));
+                }
+                Key::K | Key::P
+                    if !ime && ctrl && !modifiers.alt && !modifiers.shift =>
+                {
+                    actions.push(Action::MovePickerSelection(-1));
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
     let search_focused = ctx.memory(|m| m.has_focus(search_id()));
     if search_focused {
         let has_ime_event = events
@@ -261,14 +342,79 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let drives = app.drives.clone();
     let show_hidden = app.show_hidden;
     let three_pane = app.three_pane;
+    let theme_mode = app.config.theme;
     let filter = app.active_tab().filter.clone();
     let filter_focus = app.filter_focus;
     let visible_len = app.active_tab().visible.len();
     let is_loading = app.active_tab().loading;
+    let show_tabs = app.tabs.len() > 1;
+    let tabs_info: Vec<(String, String, bool)> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let short = truncate_tab_title(&tab.title(), 24);
+            (
+                format!("{}: {short}", index + 1),
+                tab.cwd.display().to_string(),
+                index == app.active_tab,
+            )
+        })
+        .collect();
     let mut panel_actions = Vec::new();
 
     egui::Panel::top("top_bar").show(ui, |ui| {
         ui.add_space(2.0);
+        if show_tabs {
+            ui.horizontal(|ui| {
+                let plus_reserve = 32.0;
+                let strip_width = (ui.available_width() - plus_reserve).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(strip_width, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tab_bar_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (index, (label, tooltip, active)) in
+                                        tabs_info.iter().enumerate()
+                                    {
+                                        if ui
+                                            .selectable_label(*active, label)
+                                            .on_hover_text(tooltip)
+                                            .clicked()
+                                        {
+                                            panel_actions
+                                                .push(Action::SwitchTab(index));
+                                        }
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("关闭标签")
+                                            .clicked()
+                                        {
+                                            panel_actions.push(
+                                                Action::CloseTabAt(index),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                    },
+                );
+                if ui
+                    .small_button("+")
+                    .on_hover_text("新建标签 (t)")
+                    .clicked()
+                {
+                    panel_actions.push(Action::NewTab);
+                }
+            });
+            ui.separator();
+        }
         ui.horizontal(|ui| {
             if ui.button("↑").on_hover_text("上级 (h)").clicked() {
                 panel_actions.push(Action::GoParent);
@@ -336,6 +482,17 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
+                    let theme_icon = match theme_mode {
+                        ThemeMode::Dark => "☀",
+                        ThemeMode::Light => "☾",
+                    };
+                    if ui
+                        .button(theme_icon)
+                        .on_hover_text("切换暗/亮主题")
+                        .clicked()
+                    {
+                        panel_actions.push(Action::ToggleTheme);
+                    }
                     let mut hidden = show_hidden;
                     if ui.checkbox(&mut hidden, "隐藏文件").changed() {
                         panel_actions.push(Action::ToggleHidden);
@@ -409,6 +566,16 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     actions.extend(panel_actions);
 }
 
+fn truncate_tab_title(title: &str, max_chars: usize) -> String {
+    let mut chars = title.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn volume_placeholder() -> &'static str {
     #[cfg(windows)]
     {
@@ -430,7 +597,12 @@ fn current_volume<'a>(volumes: &'a [PathBuf], cwd: &Path) -> Option<&'a Path> {
         .map(PathBuf::as_path)
 }
 
-fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn status_bar(
+    app: &App,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    palette: &ThemePalette,
+) {
     egui::Panel::bottom("status_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
             if app.status.is_empty() {
@@ -439,9 +611,9 @@ fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 );
             } else {
                 let color = if app.status_error {
-                    Color32::from_rgb(235, 110, 110)
+                    palette.status_error_color
                 } else {
-                    Color32::from_rgb(140, 140, 150)
+                    palette.status_color
                 };
                 ui.colored_label(color, &app.status);
             }
@@ -452,7 +624,7 @@ fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         if yank.cut { "剪切" } else { "复制" },
                         yank.paths.len()
                     ))
-                    .color(Color32::from_rgb(200, 180, 90)),
+                    .color(palette.badge_color),
                 );
             }
             let tab = app.active_tab();
@@ -462,7 +634,7 @@ fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         "[范围选 {} 项]",
                         tab.marked.len()
                     ))
-                    .color(Color32::from_rgb(230, 185, 75)),
+                    .color(palette.badge_color),
                 );
             } else if !tab.marked.is_empty() {
                 ui.label(
@@ -470,7 +642,7 @@ fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                         "[已选 {} 项]",
                         tab.marked.len()
                     ))
-                    .color(Color32::from_rgb(230, 185, 75)),
+                    .color(palette.badge_color),
                 );
             }
             if let Some(op) = &app.active_file_op {
@@ -495,7 +667,14 @@ fn status_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn parent_panel(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn parent_panel(
+    app: &App,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    palette: &ThemePalette,
+    font_size: f32,
+    row_height: f32,
+) {
     let tab = app.active_tab();
     egui::Panel::left("parent_panel")
         .resizable(true)
@@ -524,10 +703,11 @@ fn parent_panel(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 return;
             }
             egui::ScrollArea::vertical()
+                .id_salt(("parent_panel_scroll", tab.id))
                 .auto_shrink([false, false])
                 .show_rows(
                     ui,
-                    ROW_HEIGHT,
+                    row_height,
                     tab.parent_entries.len(),
                     |ui, range| {
                         for row in range {
@@ -535,18 +715,24 @@ fn parent_panel(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                             let is_current = entry.path == tab.cwd;
                             let width = ui.available_width();
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(width, ROW_HEIGHT),
+                                egui::vec2(width, row_height),
                                 Sense::click(),
                             );
                             if is_current {
                                 ui.painter().rect_filled(
                                     rect,
                                     egui::CornerRadius::same(3),
-                                    Color32::from_rgb(42, 48, 58),
+                                    palette.parent_current_bg,
                                 );
                             }
                             paint_compact_entry(
-                                ui, rect, &entry.name, entry.kind, is_current,
+                                ui,
+                                rect,
+                                &entry.name,
+                                entry.kind,
+                                is_current,
+                                palette,
+                                font_size,
                             );
                             if entry.is_dir() && resp.clicked() {
                                 actions.push(Action::JumpTo(
@@ -559,7 +745,14 @@ fn parent_panel(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         });
 }
 
-fn preview_panel(app: &App, ui: &mut egui::Ui, content_width: f32) {
+fn preview_panel(
+    app: &App,
+    ui: &mut egui::Ui,
+    content_width: f32,
+    palette: &ThemePalette,
+    font_size: f32,
+    row_height: f32,
+) {
     let default_width = (content_width * 0.48).clamp(360.0, 760.0);
     let max_width = (content_width * 0.70).max(360.0);
     egui::Panel::right("preview_panel")
@@ -615,7 +808,13 @@ fn preview_panel(app: &App, ui: &mut egui::Ui, content_width: f32) {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for item in entries {
-                                    paint_dir_preview_row(ui, item);
+                                    paint_dir_preview_row(
+                                        ui,
+                                        item,
+                                        palette,
+                                        font_size,
+                                        row_height,
+                                    );
                                 }
                                 if *truncated {
                                     ui.weak(format!(
@@ -631,8 +830,7 @@ fn preview_panel(app: &App, ui: &mut egui::Ui, content_width: f32) {
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let theme =
-                                egui_extras::syntax_highlighting::CodeTheme::dark(13.0);
+                            let theme = palette.code_theme(font_size);
                             egui_extras::syntax_highlighting::code_view_ui(
                                 ui, &theme, content, language,
                             );
@@ -663,17 +861,27 @@ fn preview_panel(app: &App, ui: &mut egui::Ui, content_width: f32) {
                     ));
                 }
                 Some(Preview::Error(message)) => {
-                    ui.colored_label(Color32::from_rgb(235, 110, 110), message);
+                    ui.colored_label(palette.status_error_color, message);
                 }
             }
         });
 }
 
-fn paint_dir_preview_row(ui: &mut egui::Ui, item: &DirPreviewItem) {
+fn paint_dir_preview_row(
+    ui: &mut egui::Ui,
+    item: &DirPreviewItem,
+    palette: &ThemePalette,
+    font_size: f32,
+    row_height: f32,
+) {
     let width = ui.available_width();
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::hover());
-    paint_compact_entry(ui, rect, &item.name, item.kind, false);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, row_height),
+        Sense::hover(),
+    );
+    paint_compact_entry(
+        ui, rect, &item.name, item.kind, false, palette, font_size,
+    );
 }
 
 fn reveal_menu_label() -> &'static str {
@@ -695,7 +903,14 @@ fn reveal_menu_label() -> &'static str {
     }
 }
 
-fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn file_list(
+    app: &App,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    palette: &ThemePalette,
+    font_size: f32,
+    row_height: f32,
+) {
     let tab = app.active_tab();
     let current_page_step = app.page_step;
     let has_yank = app.yank.is_some();
@@ -720,12 +935,13 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
         let mut clicked = None;
         let mut opened = None;
-        let mut area =
-            egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("file_list_scroll", tab.id))
+            .auto_shrink([false, false]);
         if let Some(offset) = tab.scroll_offset {
             area = area.vertical_scroll_offset(offset);
         }
-        let out = area.show_rows(ui, ROW_HEIGHT, tab.visible.len(), |ui, range| {
+        let out = area.show_rows(ui, row_height, tab.visible.len(), |ui, range| {
             for row in range {
                 let entry = &tab.entries[tab.visible[row]];
                 let selected = row == tab.selected;
@@ -733,17 +949,19 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 let entry_path = entry.path.clone();
                 let entry_is_dir = entry.is_dir();
                 let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), ROW_HEIGHT),
+                    egui::vec2(ui.available_width(), row_height),
                     Sense::click(),
                 );
                 if selected {
                     ui.painter().rect_filled(
                         rect,
                         egui::CornerRadius::same(3),
-                        Color32::from_rgb(38, 79, 120),
+                        palette.selected_bg,
                     );
                 }
-                paint_row(ui, rect, entry, selected, marked);
+                paint_row(
+                    ui, rect, entry, selected, marked, palette, font_size,
+                );
                 if resp.clicked() {
                     clicked = Some(row);
                 }
@@ -821,8 +1039,11 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
         });
 
+        let spacing_y = ui.spacing().item_spacing.y;
+        let scroll_margin = ui.spacing().scroll.content_margin;
+        let row_stride = row_height + spacing_y;
         let view_h = out.inner_rect.height();
-        let half_page = ((view_h / ROW_HEIGHT).floor() as isize) / 2;
+        let half_page = ((view_h / row_stride).floor() as isize) / 2;
         let page_step = half_page.max(5);
         if page_step != current_page_step {
             actions.push(Action::SetPageStep(page_step));
@@ -836,7 +1057,10 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             if let Some(offset) = compute_edge_scroll_offset(
                 current_offset,
                 view_h,
-                ROW_HEIGHT,
+                row_height,
+                spacing_y,
+                scroll_margin.top as f32,
+                scroll_margin.bottom as f32,
                 target,
             ) {
                 actions.push(Action::SetScrollOffset(Some(offset)));
@@ -853,19 +1077,19 @@ fn file_list(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn marker_for(kind: Kind) -> (&'static str, Color32) {
+fn marker_for(kind: Kind, palette: &ThemePalette) -> (&'static str, Color32) {
     match kind {
-        Kind::Dir => ("▸", Color32::from_rgb(110, 170, 255)),
-        Kind::Link => ("↗", Color32::from_rgb(190, 140, 255)),
-        Kind::File => ("·", Color32::from_rgb(120, 120, 130)),
+        Kind::Dir => ("▸", palette.dir_color),
+        Kind::Link => ("↗", palette.link_color),
+        Kind::File => ("·", palette.meta_color),
     }
 }
 
-fn kind_name_color(kind: Kind) -> Color32 {
+fn kind_name_color(kind: Kind, palette: &ThemePalette) -> Color32 {
     match kind {
-        Kind::Dir => Color32::from_rgb(110, 170, 255),
-        Kind::Link => Color32::from_rgb(190, 140, 255),
-        Kind::File => Color32::from_rgb(215, 215, 220),
+        Kind::Dir => palette.dir_color,
+        Kind::Link => palette.link_color,
+        Kind::File => palette.file_color,
     }
 }
 
@@ -875,14 +1099,16 @@ fn paint_compact_entry(
     name: &str,
     kind: Kind,
     highlighted: bool,
+    palette: &ThemePalette,
+    font_size: f32,
 ) {
-    let font = FontId::monospace(14.0);
+    let font = FontId::monospace(font_size);
     let y = rect.center().y;
-    let (marker, marker_color) = marker_for(kind);
+    let (marker, marker_color) = marker_for(kind, palette);
     let name_color = if highlighted {
-        Color32::WHITE
+        palette.selected_text
     } else {
-        kind_name_color(kind)
+        kind_name_color(kind, palette)
     };
     let painter = ui.painter();
     painter.text(
@@ -920,9 +1146,11 @@ fn paint_row(
     entry: &fs_util::Entry,
     selected: bool,
     marked: bool,
+    palette: &ThemePalette,
+    font_size: f32,
 ) {
-    let font = FontId::monospace(14.0);
-    let meta_font = FontId::monospace(12.0);
+    let font = FontId::monospace(font_size);
+    let meta_font = FontId::monospace((font_size - 2.0).max(9.0));
     let y = rect.center().y;
 
     if marked {
@@ -931,7 +1159,7 @@ fn paint_row(
             painter.rect_filled(
                 rect,
                 egui::CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(230, 185, 75, 22),
+                palette.mark_bg_color,
             );
         }
         let bar = egui::Rect::from_min_size(
@@ -941,17 +1169,17 @@ fn paint_row(
         painter.rect_filled(
             bar,
             egui::CornerRadius::ZERO,
-            Color32::from_rgb(230, 185, 75),
+            palette.mark_bar_color,
         );
     }
 
-    let (marker, marker_color) = marker_for(entry.kind);
+    let (marker, marker_color) = marker_for(entry.kind, palette);
     let name_color = if selected {
-        Color32::WHITE
+        palette.selected_text
     } else if entry.hidden {
-        Color32::from_rgb(110, 110, 118)
+        palette.hidden_color
     } else {
-        kind_name_color(entry.kind)
+        kind_name_color(entry.kind, palette)
     };
 
     let painter = ui.painter();
@@ -985,9 +1213,9 @@ fn paint_row(
     );
 
     let meta_color = if selected {
-        Color32::from_rgb(225, 225, 230)
+        palette.meta_selected_color
     } else {
-        Color32::from_rgb(125, 125, 135)
+        palette.meta_color
     };
     let size = if entry.kind == Kind::Dir {
         String::new()
@@ -1010,7 +1238,12 @@ fn paint_row(
     );
 }
 
-fn dialog_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+fn dialog_window(
+    app: &App,
+    ctx: &egui::Context,
+    actions: &mut Vec<Action>,
+    palette: &ThemePalette,
+) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
@@ -1050,7 +1283,7 @@ fn dialog_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
             }
             if let Some(message) = &error_text {
                 ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(235, 110, 110), message);
+                ui.colored_label(palette.status_error_color, message);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1144,6 +1377,121 @@ fn delete_confirm_window(app: &App, ctx: &egui::Context, actions: &mut Vec<Actio
     }
 }
 
+fn picker_window(
+    app: &App,
+    ctx: &egui::Context,
+    actions: &mut Vec<Action>,
+) {
+    let Some(picker) = app.picker.clone() else {
+        return;
+    };
+    let title = match &picker {
+        Picker::Bookmarks { .. } => "书签",
+        Picker::History { .. } => "目录历史",
+    };
+    let is_bookmarks = matches!(picker, Picker::Bookmarks { .. });
+    let selected = picker.selected();
+    let focus = app.picker_focus;
+    let scroll_to_selected = app.picker_scroll_to_selected;
+    let mut query = picker.query().to_owned();
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            let hint = if is_bookmarks {
+                "搜索书签…"
+            } else {
+                "搜索最近目录…"
+            };
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .id(picker_id())
+                    .hint_text(hint)
+                    .desired_width(420.0),
+            );
+            if focus {
+                resp.request_focus();
+                actions.push(Action::SetPickerFocus(false));
+            }
+            if resp.changed() {
+                actions.push(Action::UpdatePickerQuery(query.clone()));
+            }
+            ui.separator();
+            let items: Vec<(String, PathBuf)> = if is_bookmarks {
+                app.bookmarks
+                    .filter(&query)
+                    .iter()
+                    .map(|bookmark| {
+                        (bookmark.name.clone(), bookmark.path.clone())
+                    })
+                    .collect()
+            } else {
+                app.history
+                    .search(&query, history::current_unix_secs())
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.path.display().to_string(),
+                            entry.path.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            if items.is_empty() {
+                ui.weak(if is_bookmarks {
+                    "没有匹配的书签"
+                } else {
+                    "没有匹配的目录历史"
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for (index, (label, path)) in
+                            items.iter().enumerate()
+                        {
+                            ui.horizontal(|ui| {
+                                let text = if is_bookmarks {
+                                    format!("{label}  {}", path.display())
+                                } else {
+                                    label.clone()
+                                };
+                                let row_resp = ui.selectable_label(
+                                    index == selected,
+                                    text,
+                                );
+                                if index == selected && scroll_to_selected {
+                                    row_resp.scroll_to_me(None);
+                                }
+                                if row_resp.clicked() {
+                                    actions.push(
+                                        Action::SetPickerSelected(index),
+                                    );
+                                    actions.push(Action::CommitPicker);
+                                }
+                                if is_bookmarks
+                                    && ui
+                                        .small_button("✕")
+                                        .on_hover_text("删除书签")
+                                        .clicked()
+                                {
+                                    actions.push(Action::RemoveBookmark(
+                                        path.clone(),
+                                    ));
+                                }
+                            });
+                        }
+                    });
+            }
+            if scroll_to_selected {
+                actions.push(Action::ClearPickerScroll);
+            }
+            ui.add_space(4.0);
+            ui.weak("↑/↓ 选择 · Enter 跳转 · Esc 取消");
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1177,24 +1525,51 @@ mod tests {
     #[test]
     fn edge_scroll_aligns_above_and_below_and_keeps_inside_rows() {
         assert_eq!(
-            compute_edge_scroll_offset(50.0, 100.0, 20.0, 0),
+            compute_edge_scroll_offset(50.0, 100.0, 20.0, 0.0, 0.0, 0.0, 0),
             Some(0.0)
         );
         assert_eq!(
-            compute_edge_scroll_offset(0.0, 100.0, 20.0, 7),
+            compute_edge_scroll_offset(0.0, 100.0, 20.0, 0.0, 0.0, 0.0, 7),
             Some(60.0)
         );
         assert_eq!(
-            compute_edge_scroll_offset(40.0, 100.0, 20.0, 3),
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 0.0, 0.0, 0.0, 3),
             None
         );
         assert_eq!(
-            compute_edge_scroll_offset(40.0, 100.0, 20.0, 2),
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 0.0, 0.0, 0.0, 2),
             None
         );
         assert_eq!(
-            compute_edge_scroll_offset(40.0, 100.0, 20.0, 7),
+            compute_edge_scroll_offset(40.0, 100.0, 20.0, 0.0, 0.0, 0.0, 7),
             Some(60.0)
+        );
+    }
+
+    #[test]
+    fn edge_scroll_accounts_for_row_spacing_and_margins() {
+        // row_height = 22, spacing = 4 -> stride = 26.
+        // Row 9 spans 234..256 (fits in 260px viewport); row 10 spans 260..282.
+        assert_eq!(
+            compute_edge_scroll_offset(0.0, 260.0, 22.0, 4.0, 0.0, 0.0, 9),
+            None
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(0.0, 260.0, 22.0, 4.0, 0.0, 0.0, 10),
+            Some(22.0)
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(22.0, 260.0, 22.0, 4.0, 0.0, 0.0, 11),
+            Some(48.0)
+        );
+        assert_eq!(
+            compute_edge_scroll_offset(48.0, 260.0, 22.0, 4.0, 0.0, 0.0, 1),
+            Some(26.0)
+        );
+        // With 4px top/bottom margin, row 0 still scrolls back to 0.0.
+        assert_eq!(
+            compute_edge_scroll_offset(20.0, 260.0, 22.0, 4.0, 4.0, 4.0, 0),
+            Some(0.0)
         );
     }
 

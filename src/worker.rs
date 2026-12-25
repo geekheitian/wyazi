@@ -15,7 +15,7 @@ pub enum DirTarget {
 
 pub struct DirRequest {
     pub req_id: u64,
-    pub tab_index: usize,
+    pub tab_id: u64,
     pub path: PathBuf,
     pub show_hidden: bool,
     pub target: DirTarget,
@@ -24,7 +24,7 @@ pub struct DirRequest {
 
 pub struct DirResponse {
     pub req_id: u64,
-    pub tab_index: usize,
+    pub tab_id: u64,
     pub path: PathBuf,
     pub target: DirTarget,
     pub result: io::Result<Vec<Entry>>,
@@ -71,20 +71,20 @@ fn dir_worker_loop(rx: Receiver<DirRequest>, tx: Sender<DirResponse>) {
         while let Ok(next) = rx.try_recv() {
             pending.push_back(next);
         }
-        let key = (request.tab_index, request.target);
+        let key = (request.tab_id, request.target);
         if let Some(index) = pending
             .iter()
-            .rposition(|queued| (queued.tab_index, queued.target) == key)
+            .rposition(|queued| (queued.tab_id, queued.target) == key)
             && let Some(newest) = pending.remove(index)
         {
             pending
-                .retain(|queued| (queued.tab_index, queued.target) != key);
+                .retain(|queued| (queued.tab_id, queued.target) != key);
             request = newest;
         }
         let result = fs_util::read_dir(&request.path, request.show_hidden);
         let response = DirResponse {
             req_id: request.req_id,
-            tab_index: request.tab_index,
+            tab_id: request.tab_id,
             path: request.path,
             target: request.target,
             result,
@@ -464,7 +464,7 @@ mod tests {
         let worker = DirWorker::spawn();
         worker.submit(DirRequest {
             req_id: 7,
-            tab_index: 0,
+            tab_id: 42,
             path: tmp.path().to_path_buf(),
             show_hidden: false,
             target: DirTarget::Current,
@@ -475,7 +475,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("dir worker should respond");
         assert_eq!(response.req_id, 7);
-        assert_eq!(response.tab_index, 0);
+        assert_eq!(response.tab_id, 42);
         assert_eq!(response.target, DirTarget::Current);
         let entries = response.result.unwrap();
         assert_eq!(entries.len(), 1);
@@ -522,12 +522,13 @@ mod tests {
         fs::write(tmp.path().join("a.txt"), b"a").unwrap();
         let mut app = App::with_cwd(tmp.path().to_path_buf());
         app.reload();
+        let tab_id = app.active_tab().id;
         let current = app.active_tab().dir_req_id;
         let stale_id = current - 1;
         let junk = entry_for(&tmp.path().join("stale.txt"));
         app.handle_dir_response(DirResponse {
             req_id: stale_id,
-            tab_index: 0,
+            tab_id,
             path: tmp.path().to_path_buf(),
             target: DirTarget::Current,
             result: Ok(vec![junk]),
@@ -539,7 +540,7 @@ mod tests {
         let fresh = entry_for(&tmp.path().join("fresh.txt"));
         app.handle_dir_response(DirResponse {
             req_id: current,
-            tab_index: 0,
+            tab_id,
             path: tmp.path().to_path_buf(),
             target: DirTarget::Current,
             result: Ok(vec![fresh]),

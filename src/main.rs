@@ -2,10 +2,14 @@
 
 mod action;
 mod app;
+mod bookmarks;
+mod config;
 mod fs_util;
+mod history;
 mod keymap;
 mod preview;
 mod tab;
+mod theme;
 mod ui;
 mod worker;
 
@@ -94,7 +98,6 @@ fn cjk_font_candidates() -> Vec<std::path::PathBuf> {
 }
 
 fn setup_style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 4.0);
         style.spacing.button_padding = egui::vec2(6.0, 3.0);
