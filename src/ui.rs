@@ -7,6 +7,7 @@ use crate::action::Action;
 use crate::app::{App, Dialog, Picker};
 use crate::archive;
 use crate::config::ThemeMode;
+use crate::drag_out;
 use crate::fs_util::{self, Kind};
 use crate::history;
 use crate::markdown::{InlineSpan, MAX_MD_BLOCKS, MarkdownBlock, MarkdownDoc};
@@ -97,12 +98,23 @@ fn search_id() -> egui::Id {
     egui::Id::new("wyazi-search")
 }
 
-pub fn draw(app: &mut App, ui: &mut egui::Ui) {
+pub fn draw(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    frame: Option<&eframe::Frame>,
+) {
     let ctx = ui.ctx().clone();
     app.poll_events(&ctx);
 
     let mut actions = Vec::new();
     handle_input(app, &ctx, &mut actions);
+    if app.drag_initiated
+        && ctx.input(|i| {
+            !i.pointer.primary_down() || i.pointer.primary_pressed()
+        })
+    {
+        actions.push(Action::SetDragInitiated(false));
+    }
     let dropped: Vec<PathBuf> = ctx.input(|i| {
         i.raw
             .dropped_files
@@ -114,10 +126,10 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     if !dropped.is_empty() {
         actions.push(Action::DropFiles(dropped));
     }
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
 
     top_bar(app, ui, &mut actions);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
 
     let palette = ThemePalette::for_mode(app.config.theme);
     let font_size = app.config.font_size;
@@ -126,7 +138,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     app.tick_preview(&ctx);
 
     status_bar(app, ui, &mut actions, &palette);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
     let content_width = ui.available_width();
     if app.three_pane && content_width >= THREE_PANE_MIN_WIDTH {
         parent_panel(
@@ -137,7 +149,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             font_size,
             row_height,
         );
-        dispatch_actions(app, &mut actions, &ctx);
+        dispatch_actions(app, &mut actions, &ctx, frame);
     }
     preview_panel(
         app,
@@ -149,14 +161,14 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         row_height,
     );
     file_list(app, ui, &mut actions, &palette, font_size, row_height);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
 
     dialog_window(app, &ctx, &mut actions, &palette);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
     delete_confirm_window(app, &ctx, &mut actions);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
     picker_window(app, &ctx, &mut actions);
-    dispatch_actions(app, &mut actions, &ctx);
+    dispatch_actions(app, &mut actions, &ctx, frame);
     if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
         draw_drop_overlay(app, &ctx, &palette, font_size);
     }
@@ -199,12 +211,18 @@ fn dispatch_actions(
     app: &mut App,
     actions: &mut Vec<Action>,
     ctx: &egui::Context,
+    frame: Option<&eframe::Frame>,
 ) {
     if actions.is_empty() {
         return;
     }
     for action in actions.drain(..) {
-        app.dispatch(action);
+        match action {
+            Action::StartDragOut { row } => {
+                app.start_drag_out(row, frame);
+            }
+            other => app.dispatch(other),
+        }
     }
     ctx.request_repaint();
 }
@@ -1996,6 +2014,7 @@ fn file_list(
 
         let mut clicked = None;
         let mut opened = None;
+        let mut drag_requested = false;
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("file_list_scroll", tab.id))
             .auto_shrink([false, false]);
@@ -2011,7 +2030,7 @@ fn file_list(
                 let entry_is_dir = entry.is_dir();
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), row_height),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
                 if selected {
                     ui.painter().rect_filled(
@@ -2028,6 +2047,27 @@ fn file_list(
                 }
                 if resp.double_clicked() {
                     opened = Some(row);
+                }
+                let modal_open = app.dialog.is_some()
+                    || app.pending_delete.is_some()
+                    || app.picker.is_some();
+                if !modal_open
+                    && !app.drag_initiated
+                    && !drag_requested
+                    && resp.dragged_by(egui::PointerButton::Primary)
+                    && ui.input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .zip(i.pointer.interact_pos())
+                            .is_some_and(|(origin, pos)| {
+                                origin.distance(pos)
+                                    >= drag_out::DRAG_START_THRESHOLD
+                            })
+                    })
+                {
+                    drag_requested = true;
+                    actions.push(Action::SetDragInitiated(true));
+                    actions.push(Action::StartDragOut { row });
                 }
                 if resp.secondary_clicked() && !marked {
                     if !tab.marked.is_empty() || tab.visual_anchor.is_some() {

@@ -5,6 +5,7 @@ mod app;
 mod archive;
 mod bookmarks;
 mod config;
+mod drag_out;
 mod fs_util;
 mod history;
 mod keymap;

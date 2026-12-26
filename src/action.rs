@@ -69,6 +69,8 @@ pub enum Action {
     ToggleMarkdownSource,
     SelectPreviewSheet(usize),
     DropFiles(Vec<PathBuf>),
+    StartDragOut { row: usize },
+    SetDragInitiated(bool),
     CalcSize,
     CancelSizeCalc,
     CopyPreviewText,

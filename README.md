@@ -31,6 +31,10 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 - External drag-and-drop in: drop files or folders from Finder/Explorer onto
   the window to asynchronously copy them into the current directory (never
   overwrites, read-only guard inside archives, preserves the yank buffer)
+- Native cross-app drag-out: drag a single file/folder or the whole marked
+  multi-selection out of the file list into browsers, chat apps, IDEs, and
+  Finder/Explorer; always copies (never moves) the originals, and stays
+  read-only inside archives
 - Async directory and multi-selection size calculation (`i`, `du` style):
   background walk with live progress in the status bar, cancel button, and
   symlink-cycle protection
@@ -98,7 +102,8 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 | `[` / `]` | previous / next page in PDF preview |
 
 Mouse: click to select, double-click to open, right-click for the built-in
-context menu.
+context menu, drag a row to drag files/folders out to other applications
+(marked items drag together in list order).
 
 ## Configuration
 
@@ -202,4 +207,5 @@ packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## TODO
 
-- Native drag-out (v0.4 roadmap)
+- v0.4.0 core items complete (external drop-in, expanded previews, native
+  cross-app drag-out)

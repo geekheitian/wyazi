@@ -10,6 +10,7 @@ use crate::action::Action;
 use crate::archive;
 use crate::bookmarks::BookmarkStore;
 use crate::config::{Config, ThemeMode};
+use crate::drag_out::{self, DragOutBackend, NativeDragOut, NoopDragOut};
 use crate::fs_util::{self, Entry};
 use crate::history::{self, DirHistory};
 use crate::keymap::Keymap;
@@ -147,6 +148,8 @@ pub struct App {
     pub status_error: bool,
     pub yank: Option<Yank>,
     pub sys_clipboard: Arc<dyn FileClipboard>,
+    pub drag_out: Arc<dyn DragOutBackend>,
+    pub drag_initiated: bool,
     pub undo_stack: UndoStack,
     pub dialog: Option<Dialog>,
     pub dialog_error: Option<String>,
@@ -188,6 +191,7 @@ impl App {
         let data_dir = fs_util::config_dir();
         let mut app = Self::with_storage(cwd, Some(data_dir));
         app.sys_clipboard = Arc::new(SystemFileClipboard);
+        app.drag_out = Arc::new(NativeDragOut);
         app.ctx = Some(ctx.clone());
         theme::apply_theme(ctx, app.config.theme);
         app.ensure_watcher();
@@ -210,6 +214,11 @@ impl App {
         let mut app = Self::with_storage(cwd, None);
         app.sys_clipboard = clipboard;
         app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_drag_out(&mut self, backend: Arc<dyn DragOutBackend>) {
+        self.drag_out = backend;
     }
 
     pub(crate) fn with_storage(
@@ -273,6 +282,8 @@ impl App {
             status_error: false,
             yank: None,
             sys_clipboard: Arc::new(NoopFileClipboard),
+            drag_out: Arc::new(NoopDragOut),
+            drag_initiated: false,
             undo_stack: UndoStack::new(),
             dialog: None,
             dialog_error: None,
@@ -1234,6 +1245,68 @@ impl App {
         );
     }
 
+    pub fn start_drag_out(
+        &mut self,
+        row: usize,
+        frame: Option<&eframe::Frame>,
+    ) {
+        if self.active_tab().location.is_archive() {
+            self.set_status("压缩包内为只读模式，请先按 e 提取后再拖出");
+            return;
+        }
+        let entry_path = {
+            let tab = self.active_tab();
+            let Some(&index) = tab.visible.get(row) else {
+                return;
+            };
+            let Some(entry) = tab.entries.get(index) else {
+                return;
+            };
+            entry.path.clone()
+        };
+        let targets = {
+            let tab = self.active_tab();
+            drag_out::resolve_drag_targets(
+                &entry_path,
+                &tab.entries,
+                &tab.marked,
+            )
+        };
+        if !self.active_tab().marked.contains(&entry_path) {
+            self.move_to(row);
+        }
+        let existing: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect();
+        if existing.is_empty() {
+            self.set_error("拖出的文件已不存在");
+            return;
+        }
+        match self.drag_out.start_file_drag(
+            frame,
+            &existing,
+            self.ctx.clone(),
+        ) {
+            Ok(crate::drag_out::DragOutcome::Cancelled) => {
+                self.set_status("已取消拖出");
+            }
+            Ok(
+                crate::drag_out::DragOutcome::Started
+                | crate::drag_out::DragOutcome::Dropped,
+            ) => {
+                if existing.len() > 1 {
+                    self.set_status(format!("拖出 {} 项", existing.len()));
+                } else {
+                    self.set_status("拖出文件");
+                }
+            }
+            Err(err) => {
+                self.set_error(format!("无法启动拖出: {err}"));
+            }
+        }
+    }
+
     pub fn calc_size(&mut self) {
         if self.active_tab().location.is_archive() {
             self.set_status("压缩包内暂不支持目录大小统计");
@@ -1953,6 +2026,10 @@ impl App {
                 self.preview_sheet = index;
             }
             Action::DropFiles(paths) => self.drop_files(paths),
+            Action::StartDragOut { row } => self.start_drag_out(row, None),
+            Action::SetDragInitiated(initiated) => {
+                self.drag_initiated = initiated;
+            }
             Action::CalcSize => self.calc_size(),
             Action::CancelSizeCalc => self.cancel_size_calc(),
             Action::CopyPreviewText => self.copy_preview_text(),
@@ -2016,8 +2093,8 @@ fn is_relevant_watch_event(event: &Event) -> bool {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        crate::ui::draw(self, ui);
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        crate::ui::draw(self, ui, Some(frame));
     }
 }
 
@@ -2962,6 +3039,40 @@ mod tests {
         assert_eq!(app.tabs[0].loaded_show_hidden, Some(true));
     }
 
+    struct MockDragOut {
+        calls: Mutex<Vec<Vec<PathBuf>>>,
+        outcome: crate::drag_out::DragOutcome,
+    }
+
+    impl MockDragOut {
+        fn new() -> Self {
+            Self::with_outcome(crate::drag_out::DragOutcome::Started)
+        }
+
+        fn with_outcome(outcome: crate::drag_out::DragOutcome) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                outcome,
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<PathBuf>> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::drag_out::DragOutBackend for MockDragOut {
+        fn start_file_drag(
+            &self,
+            _window: Option<&eframe::Frame>,
+            paths: &[PathBuf],
+            _ctx: Option<egui::Context>,
+        ) -> Result<crate::drag_out::DragOutcome, String> {
+            self.calls.lock().unwrap().push(paths.to_vec());
+            Ok(self.outcome)
+        }
+    }
+
     struct MockFileClipboard {
         files: Mutex<Vec<PathBuf>>,
     }
@@ -3268,6 +3379,101 @@ mod tests {
         assert_eq!(fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "A");
         assert_eq!(fs::read_to_string(&b).unwrap(), "B");
         assert!(!dst_dir.join("b.txt").exists());
+    }
+
+    #[test]
+    fn drag_out_unmarked_row_drags_only_that_item_and_selects_it() {
+        let (tmp, mut app) = app_with_files(3);
+        let backend = Arc::new(MockDragOut::new());
+        app.set_drag_out(backend.clone());
+        let marked_path = tmp.path().join("f00.txt");
+        app.active_tab_mut().marked.insert(marked_path);
+        app.active_tab_mut().selected = 0;
+
+        app.dispatch(Action::StartDragOut { row: 1 });
+
+        assert_eq!(
+            backend.calls(),
+            vec![vec![tmp.path().join("f01.txt")]]
+        );
+        assert_eq!(app.active_tab().selected, 1);
+        assert_eq!(app.status, "拖出文件");
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn drag_out_marked_row_drags_all_marked_in_list_order() {
+        let (tmp, mut app) = app_with_files(3);
+        let backend = Arc::new(MockDragOut::new());
+        app.set_drag_out(backend.clone());
+        let tab = app.active_tab_mut();
+        tab.marked.insert(tmp.path().join("f02.txt"));
+        tab.marked.insert(tmp.path().join("f00.txt"));
+        tab.selected = 0;
+
+        app.dispatch(Action::StartDragOut { row: 2 });
+
+        assert_eq!(
+            backend.calls(),
+            vec![vec![
+                tmp.path().join("f00.txt"),
+                tmp.path().join("f02.txt"),
+            ]]
+        );
+        assert_eq!(app.status, "拖出 2 项");
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn drag_out_inside_archive_refuses_without_calling_backend() {
+        let tmp = TempDir::new();
+        let zip_path = tmp.path().join("bundle.zip");
+        write_zip(&zip_path, &[("a.txt", b"A")]);
+        let mut app = App::with_cwd(tmp.path().to_path_buf());
+        let backend = Arc::new(MockDragOut::new());
+        app.set_drag_out(backend.clone());
+        select_entry_named(&mut app, "bundle.zip");
+        app.dispatch(Action::EnterSelected);
+        wait_for_dir_load(&mut app);
+        app.move_to(0);
+
+        app.dispatch(Action::StartDragOut { row: 0 });
+
+        assert!(backend.calls().is_empty());
+        assert_eq!(
+            app.status,
+            "压缩包内为只读模式，请先按 e 提取后再拖出"
+        );
+        assert!(!app.status_error);
+    }
+
+    #[test]
+    fn drag_out_missing_file_reports_error_without_calling_backend() {
+        let (tmp, mut app) = app_with_files(1);
+        let backend = Arc::new(MockDragOut::new());
+        app.set_drag_out(backend.clone());
+        fs::remove_file(tmp.path().join("f00.txt")).unwrap();
+
+        app.dispatch(Action::StartDragOut { row: 0 });
+
+        assert!(backend.calls().is_empty());
+        assert_eq!(app.status, "拖出的文件已不存在");
+        assert!(app.status_error);
+    }
+
+    #[test]
+    fn drag_out_cancelled_reports_cancelled_status() {
+        let (_tmp, mut app) = app_with_files(1);
+        let backend = Arc::new(MockDragOut::with_outcome(
+            crate::drag_out::DragOutcome::Cancelled,
+        ));
+        app.set_drag_out(backend.clone());
+
+        app.dispatch(Action::StartDragOut { row: 0 });
+
+        assert_eq!(backend.calls().len(), 1);
+        assert_eq!(app.status, "已取消拖出");
+        assert!(!app.status_error);
     }
 
     #[test]

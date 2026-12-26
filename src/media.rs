@@ -649,15 +649,14 @@ fn ffmpeg_command(abs_path: &Path, out_png: &Path, seek: bool) -> Command {
     if seek {
         command.args(["-ss", "00:00:01"]);
     }
+    let scale_filter = format!(
+        "scale={MAX_MEDIA_THUMB_DIM}:-1:force_original_aspect_ratio=decrease"
+    );
     command
         .arg("-i")
         .arg(abs_path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=1200:-1:force_original_aspect_ratio=decrease",
-        ])
+        .args(["-frames:v", "1", "-vf"])
+        .arg(scale_filter)
         .arg(out_png);
     command
 }
