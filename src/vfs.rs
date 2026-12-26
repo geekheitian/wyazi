@@ -102,11 +102,12 @@ impl VfsLocation {
 pub fn list_dir(
     location: &VfsLocation,
     show_hidden: bool,
+    sort: crate::sort::Sort,
 ) -> io::Result<Vec<Entry>> {
     match location {
-        VfsLocation::Local(path) => fs_util::read_dir(path, show_hidden),
+        VfsLocation::Local(path) => fs_util::read_dir(path, show_hidden, sort),
         VfsLocation::Archive { archive, inner } => {
-            archive::list_archive_dir(archive, inner, show_hidden)
+            archive::list_sorted(archive, inner, show_hidden, sort)
         }
     }
 }

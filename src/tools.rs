@@ -177,6 +177,39 @@ pub struct Panel {
     preview: Option<(PathBuf, Receiver<String>, String)>,
 }
 impl App {
+    pub(crate) fn open_result(
+        &mut self,
+        path: &std::path::Path,
+        locate: bool,
+        include_hidden: bool,
+    ) -> Result<(), String> {
+        let meta = path
+            .symlink_metadata()
+            .map_err(|err| format!("结果已失效，请重新搜索 · {err}"))?;
+        if locate {
+            let parent = path
+                .parent()
+                .filter(|p| p.is_dir())
+                .ok_or("上级目录已失效")?;
+            let hidden = fs_util::is_hidden(
+                &path.file_name().unwrap_or_default().to_string_lossy(),
+                Some(&meta),
+            );
+            if hidden && !include_hidden {
+                return Err("该文件已隐藏，请重新搜索".into());
+            }
+            self.show_hidden |= hidden;
+            self.navigate_local(parent.to_owned(), Some(path.to_owned()));
+        } else if path.is_dir() {
+            self.jump_to(path.to_owned());
+        } else if path.is_file() {
+            fs_util::open_with_default(path).map_err(|err| err.to_string())?;
+        } else {
+            return Err("无法打开特殊文件或失效的链接".into());
+        }
+        Ok(())
+    }
+
     pub fn open_tools(&mut self, mode: Mode) {
         if mode == Mode::Search && self.active_tab().local_dir().is_none() {
             self.set_status("请在本地目录搜索");
@@ -207,7 +240,12 @@ impl Panel {
         if let Some(deadline) = self.deadline {
             if Instant::now() >= deadline {
                 self.deadline = None;
-                match Scan::start(app.active_tab().cwd.clone(), &self.query, self.hidden) {
+                match Scan::start(
+                    &app.search_lane,
+                    app.active_tab().cwd.clone(),
+                    &self.query,
+                    self.hidden,
+                ) {
                     Ok(scan) => self.scan = Some(scan),
                     Err(err) => self.message = err.to_string(),
                 }
@@ -239,11 +277,13 @@ impl Panel {
             }
         }
     }
-    fn preview(&mut self, ui: &mut Ui) {
+    fn preview(&mut self, ui: &mut Ui, app: &App) {
         let Some(path) = self.paths.get(self.row) else {
             return;
         };
-        // Allow only one summary read per panel, even on slow volumes.
+        if self.preview.as_ref().is_some_and(|p| p.0 != *path) {
+            self.preview = None;
+        }
         if let Some((_, rx, text)) = &mut self.preview
             && text.is_empty()
         {
@@ -256,10 +296,10 @@ impl Panel {
                 }
             }
         }
-        if self.preview.as_ref().is_none_or(|p| p.0 != *path) {
+        if self.preview.is_none() {
             let (tx, rx) = mpsc::channel();
             let target = path.clone();
-            std::thread::spawn(move || {
+            app.summary_lane.submit(move || {
                 let _ = tx.send(search::summary(&target).unwrap_or_else(|e| e.to_string()));
             });
             self.preview = Some((path.clone(), rx, String::new()));
@@ -356,7 +396,7 @@ impl Panel {
             ui.checkbox(&mut self.sort.descending, "降序  D");
             ui.checkbox(&mut self.sort.mix_dirs, "文件夹与文件混排  F");
             if ui.button("应用  Enter").clicked() || enter {
-                app.active_tab_mut().resort(self.sort);
+                app.resort(self.sort);
                 return;
             }
             app.tools = Some(self);
@@ -386,6 +426,7 @@ impl Panel {
             if search {
                 self.scan = None;
                 self.paths.clear();
+                self.preview = None;
 
                 self.message.clear();
                 self.deadline = (!self.query.trim().is_empty())
@@ -446,26 +487,26 @@ impl Panel {
             }
         });
         if execute {
-            if !search && let Some(c) = hits.get(self.row) {
+            if !changed
+                && !search
+                && let Some(c) = hits.get(self.row)
+            {
                 app.dispatch(c.action.clone());
                 ctx.request_repaint();
                 return;
             }
             if let Some(path) = self.paths.get(self.row) {
-                if locate && let Some(parent) = path.parent() {
-                    app.show_hidden = self.hidden;
-                    app.jump_to(parent.to_owned());
-                    app.active_tab_mut().pending_select_path = Some(path.clone());
-                } else if path.is_dir() {
-                    app.jump_to(path.clone());
-                } else if let Err(err) = fs_util::open_with_default(path) {
-                    app.set_error(err.to_string());
+                match app.open_result(path, locate, self.hidden) {
+                    Ok(()) => return,
+                    Err(err) => {
+                        self.message = err;
+                        self.preview = None;
+                    }
                 }
-                return;
             }
         }
         if search {
-            self.preview(ui);
+            self.preview(ui, app);
         }
         app.tools = Some(self);
     }

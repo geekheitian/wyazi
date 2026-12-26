@@ -788,7 +788,7 @@ fn status_bar(
         ui.horizontal(|ui| {
             if app.status.is_empty() {
                 ui.weak(
-                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · u 撤销 · e 解压 · d 删除 · r 重命名 · a 新建 · Space 标记 · . 隐藏 · / 过滤",
+                    "j/k 移动 · l 打开 · h 上级 · / 过滤 · s 搜索 · F6 排序 · Ctrl/Cmd+Shift+P 命令 · ? 帮助",
                 );
             } else {
                 let color = if app.status_error {

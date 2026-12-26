@@ -16,6 +16,7 @@ pub enum DirTarget {
 }
 
 pub struct DirRequest {
+    pub sort: crate::sort::Sort,
     pub req_id: u64,
     pub tab_id: u64,
     pub location: VfsLocation,
@@ -83,7 +84,7 @@ fn dir_worker_loop(rx: Receiver<DirRequest>, tx: Sender<DirResponse>) {
                 .retain(|queued| (queued.tab_id, queued.target) != key);
             request = newest;
         }
-        let result = vfs::list_dir(&request.location, request.show_hidden);
+        let result = vfs::list_dir(&request.location, request.show_hidden, request.sort);
         let response = DirResponse {
             req_id: request.req_id,
             tab_id: request.tab_id,
@@ -762,6 +763,7 @@ mod tests {
         fs::write(tmp.path().join("a.txt"), b"a").unwrap();
         let worker = DirWorker::spawn();
         worker.submit(DirRequest {
+            sort: Default::default(),
             req_id: 7,
             tab_id: 42,
             location: VfsLocation::Local(tmp.path().to_path_buf()),

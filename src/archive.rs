@@ -220,6 +220,15 @@ pub fn list_archive_dir(
     inner: &str,
     show_hidden: bool,
 ) -> io::Result<Vec<Entry>> {
+    list_sorted(archive_path, inner, show_hidden, Default::default())
+}
+
+pub fn list_sorted(
+    archive_path: &Path,
+    inner: &str,
+    show_hidden: bool,
+    sort: crate::sort::Sort,
+) -> io::Result<Vec<Entry>> {
     let mut map: BTreeMap<String, (bool, u64)> = BTreeMap::new();
     let mut scanned = 0usize;
     visit_entries(archive_path, &mut |meta, _reader| {
@@ -269,9 +278,7 @@ pub fn list_archive_dir(
             hidden,
         });
     }
-    entries.sort_by_cached_key(|entry| {
-        (entry.kind != Kind::Dir, entry.name.to_lowercase())
-    });
+    sort.apply(&mut entries);
     Ok(entries)
 }
 

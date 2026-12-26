@@ -1,4 +1,4 @@
-use crate::{fs_util::Entry, tab::Tab};
+use crate::{app::App, fs_util::Entry};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Field {
@@ -70,21 +70,17 @@ impl Sort {
         }
     }
 }
-impl Tab {
+
+impl App {
     pub fn resort(&mut self, sort: Sort) {
-        let selected = self.selected_entry().map(|e| e.path.clone());
-        self.sort = sort;
-        self.visual_anchor = None;
-        self.visual_base.clear();
-        sort.apply(&mut self.entries);
-        self.recompute_visible();
-        if let Some(path) = selected
-            && let Some(row) = self
-                .visible
-                .iter()
-                .position(|&i| self.entries[i].path == path)
-        {
-            self.move_to(row);
+        let tab = self.active_tab_mut();
+        if tab.sort == sort {
+            return;
         }
+        tab.sort = sort;
+        tab.visual_anchor = None;
+        tab.visual_base.clear();
+        // Use the normal request ID guard to discard earlier sort results.
+        self.reload();
     }
 }

@@ -125,7 +125,7 @@ pub fn collect_macos_volumes(volumes_dir: &Path) -> Vec<PathBuf> {
     volumes
 }
 
-pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+pub fn read_dir(path: &Path, show_hidden: bool, sort: crate::sort::Sort) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(path)? {
         let Ok(item) = item else { continue };
@@ -156,7 +156,7 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             hidden,
         });
     }
-    crate::sort::Sort::default().apply(&mut entries);
+    sort.apply(&mut entries);
     Ok(entries)
 }
 

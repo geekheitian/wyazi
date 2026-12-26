@@ -181,9 +181,6 @@ impl Tab {
 
     pub fn apply_entries(&mut self, entries: Vec<Entry>, restore_path: Option<PathBuf>) {
         self.entries = entries;
-        if self.sort != crate::sort::Sort::default() || self.local_dir().is_none() {
-            self.sort.apply(&mut self.entries);
-        }
         self.loading = false;
         let existing: HashSet<PathBuf> =
             self.entries.iter().map(|entry| entry.path.clone()).collect();
