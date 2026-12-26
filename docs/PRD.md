@@ -1,6 +1,6 @@
 # wyazi 产品需求文档（PRD）
 
-> **版本基线**：`v0.3.0` 已完成（多标签/书签/目录历史/配置主题、系统剪贴板互通、轻量 Undo、压缩包 VFS、Markdown 渲染与纯 Rust Office 预览）
+> **版本基线**：`v0.4.0` 已完成（外部拖入、SVG/HEIC/视频与纯 Rust PDF 翻页预览、预览文本可选中复制、异步目录体积统计、原生跨应用拖出）
 > **文档用途**：作为产品定位、架构边界、交互规范与版本里程碑的唯一事实来源（Single Source of Truth），供作者决策与 AI 协作开发共同遵循。
 
 ---
@@ -90,14 +90,14 @@
 
 ---
 
-### `v0.4.0` — 重度多媒体、原生拖拽与高频打磨（下一阶段）
-**目标**：在保持原生轻量体积（不打包 `pdfium` / `ffmpeg` / `libheif`）的前提下，补齐多媒体/PDF 预览、原生跨应用拖入拖出及日常高频体验打磨。
+### `v0.4.0` — 重度多媒体、原生拖拽与高频打磨（已完成）
+**目标**：在保持原生轻量体积（不打包 `pdfium` / `ffmpeg` / `libheif`）且零 `unsafe` 的前提下，补齐多媒体/PDF 预览、原生跨应用拖入拖出及日常高频体验打磨。
 
 | 阶段 | 核心功能 | 验收标准（DoD） |
 | --- | --- | --- |
-| Phase 1：外部拖入、SVG/多媒体与高频打磨 | 外部拖入当前目录（Drop In）；SVG 矢量渲染（`resvg`）；HEIC/视频元信息与系统原生缩略图桥接（绝不内置 `ffmpeg`/`libheif`，不可用时优雅降级显示元信息）；预览区文本可选中复制；目录/多选异步体积统计（`i` 键 `du`） | Finder/Explorer 拖入文件可异步复制到当前目录且防覆盖；SVG 清晰渲染；HEIC/MP4/MOV 展示尺寸/时长及系统缩略图；预览文本可拖选复制不与文件列表快捷键冲突；按 `i` 异步计算大目录总大小不卡 UI 且可取消 |
-| Phase 2：PDF 首页与翻页预览 | 原生系统渲染桥接（macOS `PDFKit`/系统渲染、Windows `Windows.Data.Pdf`/系统桥接）+ 纯 Rust 文本/元信息降级保底；后台页缓存与 `[`/`]` 翻页 | 选中 PDF 后台渲染首页并支持翻页与总页数展示；安装包不膨胀；系统渲染不可用或异常 PDF 时自动降级文本提取不崩溃 |
-| Phase 3：原生跨应用拖出（Drag Out） | 从 `wyazi` 文件列表拖出单个/多选文件至浏览器、聊天软件、IDE、Finder/Explorer（基于 `drag` crate 隔离封装 macOS `NSDraggingSession` / Win32 OLE `DoDragDrop`） | 拖出文件到外部应用可正常接收且不干扰列表单击/双击/滚轮；平台 FFI 严格隔离在独立模块 |
+| Phase 1：外部拖入、SVG/多媒体与高频打磨 | 外部拖入当前目录（Drop In）；SVG 矢量渲染（`resvg`）；HEIC/视频纯 Rust ISOBMFF 元信息解析与系统原生缩略图桥接（绝不内置 `ffmpeg`/`libheif`，不可用时优雅降级显示元信息）；预览区文本可选中复制；目录/多选异步体积统计（`i` 键 `du`） | Finder/Explorer 拖入文件可异步复制到当前目录且防覆盖；SVG 清晰渲染；HEIC/MP4/MOV 展示尺寸/时长及系统缩略图；预览文本可拖选复制不与文件列表快捷键冲突；按 `i` 异步计算大目录总大小不卡 UI 且可取消 |
+| Phase 2：PDF 首页与翻页预览 | 纯 Rust `hayro` 渲染（零 `pdfium`、零 `unsafe`）+ 系统 CJK 字体回退；后台页级 LRU 缓存与 `[`/`]` 翻页（同步支持压缩包内 PDF） | 选中 PDF 后台渲染首页并支持无防抖流畅翻页与总页数展示；安装包不膨胀；异常/超限 PDF 安全保护不崩溃 |
+| Phase 3：原生跨应用拖出（Drag Out） | 从 `wyazi` 文件列表拖出单个/多选文件至浏览器、聊天软件、IDE、Finder/Explorer（基于 `drag 2.2.0` 封装 macOS `NSDraggingSession` / Win32 OLE `DoDragDrop`，默认强制 `Copy` 语义，零 `unsafe`） | 拖出文件到外部应用可正常接收且不干扰列表单击/双击/滚轮；压缩包只读拦截与弹窗态拦截生效 |
 
 - **Windows 原生 Office 富预览（按需评估）**：若 v0.3 的纯 Rust 轻量提取无法满足复杂排版需求，再评估在 Windows 下可选接入 `IPreviewHandler`。
 
