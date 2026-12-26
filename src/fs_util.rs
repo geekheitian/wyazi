@@ -156,9 +156,7 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             hidden,
         });
     }
-    entries.sort_by_cached_key(|entry| {
-        (entry.kind != Kind::Dir, entry.name.to_lowercase())
-    });
+    crate::sort::Sort::default().apply(&mut entries);
     Ok(entries)
 }
 

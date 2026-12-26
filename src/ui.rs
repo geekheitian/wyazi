@@ -105,9 +105,20 @@ pub fn draw(
 ) {
     let ctx = ui.ctx().clone();
     app.poll_events(&ctx);
+    if let Some(panel) = app.tools.take() {
+        egui::CentralPanel::default().show(ui, |ui| panel.draw(app, ui));
+        return;
+    }
 
     let mut actions = Vec::new();
     handle_input(app, &ctx, &mut actions);
+    if actions.iter().any(|action| matches!(action, Action::Tools(_))) {
+        dispatch_actions(app, &mut actions, &ctx, frame);
+        if let Some(panel) = app.tools.take() {
+            egui::CentralPanel::default().show(ui, |ui| panel.draw(app, ui));
+            return;
+        }
+    }
     if app.drag_initiated
         && ctx.input(|i| {
             !i.pointer.primary_down() || i.pointer.primary_pressed()
@@ -391,7 +402,7 @@ fn handle_input(
         .plugin::<egui::text_selection::LabelSelectionState>()
         .lock()
         .has_selection();
-    for event in &events {
+    for (index, event) in events.iter().enumerate() {
         let egui::Event::Key {
             key,
             pressed: true,
@@ -420,6 +431,19 @@ fn handle_input(
         let Some(action) = resolved else {
             continue;
         };
+        if matches!(action, Action::Tools(_)) {
+            // Route keys typed in the same frame to the new panel. Skip the
+            // opener and its own text event so "s" starts an empty search.
+            let mut start = index + 1;
+            if matches!(events.get(start), Some(egui::Event::Text(_)))
+                && !modifiers.command && !modifiers.ctrl
+            {
+                start += 1;
+            }
+            ctx.input_mut(|input| input.events = events[start..].to_vec());
+            actions.push(action);
+            break;
+        }
         let is_escape = matches!(action, Action::CloseFilterClear);
         let had_marks = app.active_tab().visual_anchor.is_some()
             || !app.active_tab().marked.is_empty();

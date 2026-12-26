@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "macos", windows))]
 use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", windows))]
 use std::sync::{Arc, Mutex};
@@ -9,14 +10,19 @@ use crate::fs_util::Entry;
 /// Pointer travel in points required before a press on a row becomes a native drag.
 pub const DRAG_START_THRESHOLD: f32 = 6.0;
 
+#[cfg(any(test, target_os = "macos", windows))]
 const ICON_SIZE: u32 = 32;
+#[cfg(any(test, target_os = "macos", windows))]
 const ICON_BG: [f32; 4] = [37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, 1.0];
+#[cfg(any(test, target_os = "macos", windows))]
 const ICON_FG: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragOutcome {
     Started,
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     Dropped,
+    #[cfg_attr(not(any(test, target_os = "macos", windows)), allow(dead_code))]
     Cancelled,
 }
 
@@ -44,11 +50,13 @@ pub fn resolve_drag_targets(
         .collect()
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 pub fn drag_icon_png() -> &'static [u8] {
     static ICON: OnceLock<Vec<u8>> = OnceLock::new();
     ICON.get_or_init(encode_drag_icon)
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn encode_drag_icon() -> Vec<u8> {
     let mut image = image::RgbaImage::new(ICON_SIZE, ICON_SIZE);
     for py in 0..ICON_SIZE {
@@ -95,6 +103,7 @@ fn encode_drag_icon() -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn icon_sample(x: f32, y: f32) -> [f32; 4] {
     let mut out = [0.0_f32; 4];
     if inside_rounded_rect(x, y, 0.5, 0.5, 31.5, 31.5, 7.0) {
@@ -112,6 +121,7 @@ fn icon_sample(x: f32, y: f32) -> [f32; 4] {
     out
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn over(dst: &mut [f32; 4], src: [f32; 4]) {
     let sa = src[3];
     let inv = 1.0 - sa;
@@ -121,10 +131,12 @@ fn over(dst: &mut [f32; 4], src: [f32; 4]) {
     dst[3] = sa + dst[3] * inv;
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn inside_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
     x >= x0 && x <= x1 && y >= y0 && y <= y1
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn inside_rounded_rect(
     x: f32,
     y: f32,
@@ -144,6 +156,7 @@ fn inside_rounded_rect(
     dx * dx + dy * dy <= radius * radius
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 fn to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }

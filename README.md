@@ -62,10 +62,33 @@ A yazi-inspired GUI file manager for Windows and macOS, written in Rust with `eg
 - Smooth edge scrolling and collapsible breadcrumbs for deep paths
 - CJK fonts loaded from system fonts on Windows, macOS, and Linux
 
+## Finding files and commands
+
+Use `/` to filter the current directory. Press `s` to search local descendants
+by filename. Plain text matches characters in order, ignoring case (e.g.
+`rpt` matches `Report.txt`). Use `*.rs`, `file?.txt` or `[ab]*` for glob matching.
+Search skips hidden subtrees unless enabled and does not descend through
+directory symlinks. Results arrive in traversal order, capped at 10,000.
+Stop keeps partial results. Esc cancels and returns to the original view.
+Use the arrows to see a size or text summary (first 4 KiB), Enter to open
+or Shift+Enter to select the item in its parent directory.
+
+Press `F6` to choose natural name, size, modification time or extension with
+the arrow keys. Toggle descending with `d` and mixed files/folders with `f`.
+Enter applies the order to the current tab and retains the selected path.
+
+The command palette accepts Chinese labels, English action names and key
+bindings. Use arrows and Enter to execute. The help view is read-only.
+Remap these tools in `[keys]` using `search`, `sort`, `commands` and `help`.
+
 ## Keybindings
 
 | Key | Action |
 | --- | --- |
+| `s` | recursive filename search |
+| `F6` | sort this tab |
+| `Ctrl/Cmd+Shift+P` | command palette |
+| `?` | searchable shortcut help |
 | `j` / `k` / arrows | move selection |
 | `h` / `Backspace` | parent directory |
 | `l` / `Enter` / `o` | open (enter directory / launch file) |
@@ -158,6 +181,11 @@ and `history.toml`.
 cargo build
 cargo test
 ```
+
+If WGPU cannot present frames on a virtual X11 desktop, try
+`cargo run --locked --features glow` to use OpenGL.
+Run `cargo test --locked search_large_tree -- --ignored --nocapture`
+to exercise traversal, result limits and cancellation on 100,000 temporary files.
 
 ### macOS packaging
 

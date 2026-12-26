@@ -156,6 +156,7 @@ pub struct App {
     pub dialog_focus: bool,
     pub pending_delete: Option<DeleteConfirm>,
     pub filter_focus: bool,
+    pub tools: Option<crate::tools::Panel>,
     pub keymap: Keymap,
     pub ime_composing: bool,
     pub page_step: isize,
@@ -290,6 +291,7 @@ impl App {
             dialog_focus: false,
             pending_delete: None,
             filter_focus: false,
+            tools: None,
             keymap,
             ime_composing: false,
             page_step: 5,
@@ -1871,6 +1873,7 @@ impl App {
 
     pub fn dispatch(&mut self, action: Action) {
         match action {
+            Action::Tools(mode) => self.open_tools(mode),
             Action::MoveSel(delta) => self.move_sel(delta),
             Action::MoveTo(index) => self.move_to(index),
             Action::SelectRow(row) => self.move_to(row),
@@ -2135,6 +2138,73 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn recursive_search_respects_hidden_globs_and_symlinks() {
+        use crate::search::Scan;
+        let tmp = TempDir::new();
+        for dir in ["nested", ".hidden"] {
+            let path = tmp.path().join(dir);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("Report.RS"), "ok").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("loop")).unwrap();
+        for (query, hidden, expected) in [("rpt", false, 1), ("*.rs", true, 2), ("?.rs", true, 0)] {
+            let scan = Scan::start(tmp.0.clone(), query, hidden).unwrap();
+            assert_eq!(scan.rx.iter().count(), expected);
+        }
+        assert!(Scan::start(tmp.0.clone(), "[", false).is_err());
+    }
+
+    #[test]
+    fn natural_sort_and_resort_preserve_selection() {
+        use crate::sort::{Field, Sort};
+        let tmp = TempDir::new();
+        for name in ["f10.txt", "f2.txt", "a.rs"] {
+            fs::write(tmp.path().join(name), name).unwrap();
+        }
+        let mut tab = Tab::new(tmp.0.clone());
+        tab.apply_entries(fs_util::read_dir(tmp.path(), false).unwrap(), None);
+        assert_eq!(tab.entries[1].name, "f2.txt");
+        tab.move_to(1);
+        tab.resort(Sort {
+            field: Field::Size,
+            descending: true,
+            mix_dirs: false,
+        });
+        assert_eq!(tab.entries[0].name, "f10.txt");
+        assert_eq!(tab.selected_entry().unwrap().name, "f2.txt");
+        tab.resort(Sort {
+            field: Field::Extension,
+            ..Default::default()
+        });
+        assert_eq!(tab.entries[0].name, "a.rs");
+        assert_eq!(tab.selected_entry().unwrap().name, "f2.txt");
+    }
+
+    #[test]
+    #[ignore = "creates 100,000 files to measure traversal and cancellation"]
+    fn search_large_tree() {
+        use crate::search::{LIMIT, Scan};
+        let tmp = TempDir::new();
+        for i in 0..100 {
+            let dir = tmp.path().join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            for j in 0..1000 {
+                fs::write(dir.join(format!("{j}.txt")), []).unwrap();
+            }
+        }
+        let started = std::time::Instant::now();
+        let scan = Scan::start(tmp.0.clone(), "999.txt", false).unwrap();
+        assert_eq!(scan.rx.iter().count(), 100);
+        eprintln!("100k traversal {:?}", started.elapsed());
+        let scan = Scan::start(tmp.0.clone(), "*.txt", false).unwrap();
+        assert_eq!(scan.rx.iter().count(), LIMIT);
+        let scan = Scan::start(tmp.0.clone(), "*.txt", false).unwrap();
+        scan.rx.recv().unwrap();
+        drop(scan);
     }
 
     fn app_with_files(files: usize) -> (TempDir, App) {
