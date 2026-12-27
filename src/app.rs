@@ -83,6 +83,7 @@ pub struct PendingPreview {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picker {
+    Drives { query: String, selected: usize },
     Bookmarks { query: String, selected: usize },
     History { query: String, selected: usize },
 }
@@ -90,22 +91,24 @@ pub enum Picker {
 impl Picker {
     pub fn query(&self) -> &str {
         match self {
-            Picker::Bookmarks { query, .. } | Picker::History { query, .. } => {
-                query
-            }
+            Picker::Drives { query, .. }
+            | Picker::Bookmarks { query, .. }
+            | Picker::History { query, .. } => query,
         }
     }
 
     pub fn selected(&self) -> usize {
         match self {
-            Picker::Bookmarks { selected, .. }
+            Picker::Drives { selected, .. }
+            | Picker::Bookmarks { selected, .. }
             | Picker::History { selected, .. } => *selected,
         }
     }
 
     pub fn set_query(&mut self, value: String) {
         match self {
-            Picker::Bookmarks { query, selected }
+            Picker::Drives { query, selected }
+            | Picker::Bookmarks { query, selected }
             | Picker::History { query, selected } => {
                 *query = value;
                 *selected = 0;
@@ -115,7 +118,8 @@ impl Picker {
 
     pub fn set_selected(&mut self, value: usize) {
         match self {
-            Picker::Bookmarks { selected, .. }
+            Picker::Drives { selected, .. }
+            | Picker::Bookmarks { selected, .. }
             | Picker::History { selected, .. } => *selected = value,
         }
     }
@@ -529,6 +533,30 @@ impl App {
         }
     }
 
+    pub fn filtered_drives(&self, query: &str) -> impl Iterator<Item = &PathBuf> {
+        let query = query.trim().to_ascii_lowercase();
+        self.drives.iter().filter(move |drive| {
+            drive.to_string_lossy().to_ascii_lowercase().starts_with(&query)
+        })
+    }
+
+    pub fn at_drive_root(&self) -> bool {
+        cfg!(windows) && self.active_tab().local_dir()
+            .is_some_and(|path| path.has_root() && path.parent().is_none())
+    }
+
+    fn open_drives(&mut self, drives: Vec<PathBuf>) {
+        self.drives = drives;
+        let cwd = self.active_tab().cwd.to_string_lossy();
+        let selected = self.drives.iter()
+            .position(|drive| drive.to_string_lossy().eq_ignore_ascii_case(&cwd))
+            .unwrap_or(0);
+        self.picker = Some(Picker::Drives { query: String::new(), selected });
+        self.picker_focus = true;
+        self.picker_scroll_to_selected = true;
+        self.ime_composing = false;
+    }
+
     pub fn open_bookmarks(&mut self) {
         self.picker = Some(Picker::Bookmarks {
             query: String::new(),
@@ -563,6 +591,7 @@ impl App {
 
     pub fn picker_len(&self) -> usize {
         match &self.picker {
+            Some(Picker::Drives { query, .. }) => self.filtered_drives(query).count(),
             Some(Picker::Bookmarks { query, .. }) => {
                 self.bookmarks.filter(query).len()
             }
@@ -619,6 +648,7 @@ impl App {
             return;
         };
         let path = match &picker {
+            Picker::Drives { query, selected } => self.filtered_drives(query).nth(*selected).cloned(),
             Picker::Bookmarks { query, selected } => self
                 .bookmarks
                 .filter(query)
@@ -1062,6 +1092,10 @@ impl App {
     pub fn go_parent(&mut self) {
         let current = self.active_tab().location.clone();
         let Some(parent) = current.parent() else {
+            if self.at_drive_root() {
+                // Refresh here so newly mounted drives are available without restarting.
+                self.open_drives(fs_util::drives());
+            }
             return;
         };
         let pending = match &current {
@@ -3019,6 +3053,95 @@ mod tests {
         assert!(app.status.contains("已移除书签"));
         let saved = BookmarkStore::load(&data_dir.join("bookmarks.toml"));
         assert!(saved.bookmarks.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_at_drive_root_opens_picker_without_changing_location() {
+        let mut app = App::with_cwd(std::env::temp_dir());
+        let root = PathBuf::from(r"C:\");
+        app.prepare_navigation(VfsLocation::Local(root.clone()));
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::H,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        input.events.push(egui::Event::Text("h".into()));
+        ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        assert!(matches!(&app.picker, Some(Picker::Drives { query, .. }) if query.is_empty()));
+        assert!(app.drives.iter().any(|path| path == &root));
+        assert_eq!(app.active_tab().cwd, root);
+        app.dispatch(Action::ClosePicker);
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, root);
+        app.prepare_navigation(VfsLocation::Local(root.join("child")));
+        app.go_parent();
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, root);
+    }
+
+    #[test]
+    fn drive_picker_selects_current_and_filters_letters_case_insensitively() {
+        let mut app = App::with_cwd(std::env::temp_dir());
+        let c = PathBuf::from(r"C:\");
+        let d = PathBuf::from(r"D:\");
+        app.prepare_navigation(VfsLocation::Local(d.clone()));
+        app.open_drives(vec![c, d.clone()]);
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 1);
+        app.move_picker_selection(-1);
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 0);
+        app.update_picker_query("d".into());
+        assert_eq!(app.picker_len(), 1);
+        assert_eq!(app.filtered_drives("D:").next(), Some(&d));
+        app.close_picker();
+        assert_eq!(app.active_tab().cwd, d);
+    }
+
+    #[test]
+    fn drive_picker_commits_typed_destination_before_enter() {
+        let (tmp, mut app) = app_with_files(1);
+        let target = tmp.path().join("volume");
+        fs::create_dir(&target).unwrap();
+        app.open_drives(vec![tmp.0.clone(), target.clone()]);
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text(target.display().to_string()));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, target);
+        assert!(app.pending_delete.is_none());
+    }
+
+    #[test]
+    fn drive_picker_enters_selected_volume_and_rejects_removed_volume() {
+        let (tmp, mut app) = app_with_files(1);
+        let second = tmp.path().join("second");
+        fs::create_dir(&second).unwrap();
+        app.open_drives(vec![tmp.0.clone(), second.clone()]);
+        app.dispatch(Action::MovePickerSelection(1));
+        app.dispatch(Action::CommitPicker);
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().cwd, second);
+        assert!(app.picker.is_none());
+        app.open_drives(vec![tmp.path().join("removed")]);
+        app.commit_picker();
+        assert!(app.status_error);
+        assert_eq!(app.active_tab().cwd, second);
     }
 
     #[test]

@@ -90,7 +90,7 @@ Remap these tools in `[keys]` using `search`, `sort`, `commands` and `help`.
 | `Ctrl/Cmd+Shift+P` | command palette |
 | `?` | searchable shortcut help |
 | `j` / `k` / arrows | move selection |
-| `h` / `Backspace` | parent directory |
+| `h` / `Backspace` / `←` | parent directory. At a Windows drive root, open the drive picker. Type a drive letter or use ↑/↓, then Enter. Esc cancels. |
 | `l` / `Enter` / `o` | open (enter directory / launch file) |
 | `g g` / `G` | top / bottom |
 | `Ctrl+d` / `Ctrl+u` | half-page down / up |
