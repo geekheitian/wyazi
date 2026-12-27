@@ -23,7 +23,7 @@ use crate::sys_clipboard::{
 use crate::tab::Tab;
 use crate::theme;
 use crate::undo::{UndoEntry, UndoStack};
-use crate::vfs::{self, VfsLocation};
+use crate::vfs::VfsLocation;
 use crate::worker::{
     DirRequest, DirResponse, DirTarget, DirWorker, FileOpEvent, FileOpKind,
     FileOpRequest, FileOpWorker, PreviewRequest, PreviewResponse,
@@ -83,6 +83,7 @@ pub struct PendingPreview {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picker {
+    Drives { query: String, selected: usize },
     Bookmarks { query: String, selected: usize },
     History { query: String, selected: usize },
 }
@@ -90,22 +91,24 @@ pub enum Picker {
 impl Picker {
     pub fn query(&self) -> &str {
         match self {
-            Picker::Bookmarks { query, .. } | Picker::History { query, .. } => {
-                query
-            }
+            Picker::Drives { query, .. }
+            | Picker::Bookmarks { query, .. }
+            | Picker::History { query, .. } => query,
         }
     }
 
     pub fn selected(&self) -> usize {
         match self {
-            Picker::Bookmarks { selected, .. }
+            Picker::Drives { selected, .. }
+            | Picker::Bookmarks { selected, .. }
             | Picker::History { selected, .. } => *selected,
         }
     }
 
     pub fn set_query(&mut self, value: String) {
         match self {
-            Picker::Bookmarks { query, selected }
+            Picker::Drives { query, selected }
+            | Picker::Bookmarks { query, selected }
             | Picker::History { query, selected } => {
                 *query = value;
                 *selected = 0;
@@ -115,7 +118,8 @@ impl Picker {
 
     pub fn set_selected(&mut self, value: usize) {
         match self {
-            Picker::Bookmarks { selected, .. }
+            Picker::Drives { selected, .. }
+            | Picker::Bookmarks { selected, .. }
             | Picker::History { selected, .. } => *selected = value,
         }
     }
@@ -156,6 +160,9 @@ pub struct App {
     pub dialog_focus: bool,
     pub pending_delete: Option<DeleteConfirm>,
     pub filter_focus: bool,
+    pub search_lane: crate::search::Lane,
+    pub summary_lane: crate::search::Lane,
+    pub tools: Option<crate::tools::Panel>,
     pub keymap: Keymap,
     pub ime_composing: bool,
     pub page_step: isize,
@@ -189,15 +196,10 @@ impl App {
             fs_util::home(),
         );
         let data_dir = fs_util::config_dir();
-        let mut app = Self::with_storage(cwd, Some(data_dir));
+        let mut app = Self::initialize(cwd, Some(data_dir), Some(ctx.clone()));
         app.sys_clipboard = Arc::new(SystemFileClipboard);
         app.drag_out = Arc::new(NativeDragOut);
-        app.ctx = Some(ctx.clone());
         theme::apply_theme(ctx, app.config.theme);
-        app.ensure_watcher();
-        if app.three_pane {
-            app.request_parent_dir();
-        }
         app
     }
 
@@ -221,10 +223,15 @@ impl App {
         self.drag_out = backend;
     }
 
+    #[cfg(test)]
     pub(crate) fn with_storage(
         cwd: PathBuf,
         data_dir: Option<PathBuf>,
     ) -> Self {
+        Self::initialize(cwd, data_dir, None)
+    }
+
+    fn initialize(cwd: PathBuf, data_dir: Option<PathBuf>, ctx: Option<egui::Context>) -> Self {
         let (config, config_warning, bookmarks, history, bookmarks_path, history_path) =
             match data_dir {
                 Some(dir) => {
@@ -290,10 +297,13 @@ impl App {
             dialog_focus: false,
             pending_delete: None,
             filter_focus: false,
+            search_lane: Default::default(),
+            summary_lane: Default::default(),
+            tools: None,
             keymap,
             ime_composing: false,
             page_step: 5,
-            ctx: None,
+            ctx,
             active_file_op: None,
             active_size_calc: None,
             next_dir_req_id: 0,
@@ -313,7 +323,13 @@ impl App {
             bookmarks_path,
             history_path,
         };
-        app.load_initial_sync();
+        if app.ctx.is_some() {
+            app.reload_to(None);
+        }
+        #[cfg(test)]
+        if app.ctx.is_none() {
+            app.load_initial_sync();
+        }
         if let Some(warning) = config_warning {
             app.set_error(warning);
         }
@@ -321,10 +337,11 @@ impl App {
         app
     }
 
+    #[cfg(test)]
     fn load_initial_sync(&mut self) {
         let location = self.active_tab().location.clone();
         let show_hidden = self.show_hidden;
-        let result = vfs::list_dir(&location, show_hidden);
+        let result = crate::vfs::list_dir(&location, show_hidden, Default::default());
         let error = match result {
             Ok(entries) => {
                 let tab = self.active_tab_mut();
@@ -516,6 +533,30 @@ impl App {
         }
     }
 
+    pub fn filtered_drives(&self, query: &str) -> impl Iterator<Item = &PathBuf> {
+        let query = query.trim().to_ascii_lowercase();
+        self.drives.iter().filter(move |drive| {
+            drive.to_string_lossy().to_ascii_lowercase().starts_with(&query)
+        })
+    }
+
+    pub fn at_drive_root(&self) -> bool {
+        cfg!(windows) && self.active_tab().local_dir()
+            .is_some_and(|path| path.has_root() && path.parent().is_none())
+    }
+
+    fn open_drives(&mut self, drives: Vec<PathBuf>) {
+        self.drives = drives;
+        let cwd = self.active_tab().cwd.to_string_lossy();
+        let selected = self.drives.iter()
+            .position(|drive| drive.to_string_lossy().eq_ignore_ascii_case(&cwd))
+            .unwrap_or(0);
+        self.picker = Some(Picker::Drives { query: String::new(), selected });
+        self.picker_focus = true;
+        self.picker_scroll_to_selected = true;
+        self.ime_composing = false;
+    }
+
     pub fn open_bookmarks(&mut self) {
         self.picker = Some(Picker::Bookmarks {
             query: String::new(),
@@ -550,6 +591,7 @@ impl App {
 
     pub fn picker_len(&self) -> usize {
         match &self.picker {
+            Some(Picker::Drives { query, .. }) => self.filtered_drives(query).count(),
             Some(Picker::Bookmarks { query, .. }) => {
                 self.bookmarks.filter(query).len()
             }
@@ -606,6 +648,7 @@ impl App {
             return;
         };
         let path = match &picker {
+            Picker::Drives { query, selected } => self.filtered_drives(query).nth(*selected).cloned(),
             Picker::Bookmarks { query, selected } => self
                 .bookmarks
                 .filter(query)
@@ -631,7 +674,9 @@ impl App {
     }
 
     pub fn reload(&mut self) {
-        let target = self.selected_entry().map(|entry| entry.path.clone());
+        let tab = self.active_tab();
+        let target = tab.pending_select_path.clone()
+            .or_else(|| tab.selected_entry().map(|entry| entry.path.clone()));
         self.reload_to(target);
     }
 
@@ -656,6 +701,7 @@ impl App {
             tab_id,
             location: location.clone(),
             show_hidden: self.show_hidden,
+            sort: self.active_tab().sort,
             target: DirTarget::Current,
             ctx: self.ctx.clone(),
         });
@@ -691,6 +737,7 @@ impl App {
             tab_id,
             location: parent,
             show_hidden: self.show_hidden,
+            sort: Default::default(),
             target: DirTarget::Parent,
             ctx: self.ctx.clone(),
         });
@@ -1045,6 +1092,10 @@ impl App {
     pub fn go_parent(&mut self) {
         let current = self.active_tab().location.clone();
         let Some(parent) = current.parent() else {
+            if self.at_drive_root() {
+                // Refresh here so newly mounted drives are available without restarting.
+                self.open_drives(fs_util::drives());
+            }
             return;
         };
         let pending = match &current {
@@ -1067,11 +1118,14 @@ impl App {
 
     pub fn jump_to(&mut self, path: PathBuf) {
         if path.is_dir() {
-            let target = path.clone();
-            self.prepare_navigation(VfsLocation::Local(path));
-            self.reload_to(None);
-            self.record_history_visit(&target);
+            self.navigate_local(path, None);
         }
+    }
+
+    pub(crate) fn navigate_local(&mut self, path: PathBuf, select: Option<PathBuf>) {
+        self.prepare_navigation(VfsLocation::Local(path.clone()));
+        self.reload_to(select);
+        self.record_history_visit(&path);
     }
 
     pub fn jump_to_location(&mut self, location: VfsLocation) {
@@ -1871,6 +1925,7 @@ impl App {
 
     pub fn dispatch(&mut self, action: Action) {
         match action {
+            Action::Tools(mode) => self.open_tools(mode),
             Action::MoveSel(delta) => self.move_sel(delta),
             Action::MoveTo(index) => self.move_to(index),
             Action::SelectRow(row) => self.move_to(row),
@@ -2135,6 +2190,126 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn recursive_search_respects_hidden_globs_and_symlinks() {
+        let lane = crate::search::Lane::default();
+        use crate::search::Scan;
+        let tmp = TempDir::new();
+        for dir in ["nested", ".hidden"] {
+            let path = tmp.path().join(dir);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("Report.RS"), "ok").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("loop")).unwrap();
+        for (query, hidden, expected) in [("rpt", false, 1), ("*.rs", true, 2), ("?.rs", true, 0)] {
+            let scan = Scan::start(&lane, tmp.0.clone(), query, hidden).unwrap();
+            assert_eq!(scan.rx.iter().count(), expected);
+        }
+        assert!(Scan::start(&lane, tmp.0.clone(), "[", false).is_err());
+    }
+
+    #[test]
+    fn cancelled_search_releases_worker_for_next_query() {
+        use crate::search::{Lane, Scan};
+        let tmp = TempDir::new();
+        let lane = Lane::default();
+        for i in 0..300 {
+            fs::write(tmp.path().join(format!("{i}.txt")), []).unwrap();
+        }
+        let first = Scan::start(&lane, tmp.0.clone(), "*", false).unwrap();
+        first.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(first);
+        let next = Scan::start(&lane, tmp.0.clone(), "[1]23.txt", false).unwrap();
+        assert_eq!(next.rx.recv_timeout(Duration::from_secs(5)).unwrap(), tmp.path().join("123.txt"));
+        assert!(Scan::start(&lane, tmp.0.clone(), &"*".repeat(1025), false).is_err());
+    }
+
+    #[test]
+    fn locating_stale_results_preserves_tab_and_hidden_preference() {
+        let (tmp, mut app) = app_with_files(2);
+        let nested = tmp.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let file = nested.join("doc.md");
+        assert!(app.open_result(&file, true, true).is_err());
+        assert!(app.open_result(&file, false, true).is_err());
+        assert_eq!(app.active_tab().cwd, tmp.0);
+        assert!(!app.show_hidden);
+        fs::write(&file, "preview").unwrap();
+        app.open_result(&file, true, true).unwrap();
+        app.reload();
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.selected_entry().unwrap().path, file);
+        assert!(!app.show_hidden);
+    }
+
+    #[test]
+    fn newest_sort_wins_without_affecting_other_tabs() {
+        use crate::sort::Sort;
+        let (tmp, mut app) = app_with_files(4);
+        app.active_tab_mut().move_to(1);
+        let path = app.selected_entry().unwrap().path.clone();
+        for descending in [true, false, true] {
+            app.resort(Sort { descending, ..Sort::default() });
+        }
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().entries[0].name, "f03.txt");
+        assert_eq!(app.selected_entry().unwrap().path, path);
+        app.new_tab(tmp.0.clone());
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().entries[0].name, "f00.txt");
+        app.switch_tab(0);
+        assert_eq!(app.selected_entry().unwrap().path, path);
+    }
+
+    #[test]
+    fn natural_sort_and_resort_preserve_selection() {
+        use crate::sort::{Field, Sort};
+        let tmp = TempDir::new();
+        for name in ["f10.txt", "f2.txt", "a.rs"] {
+            fs::write(tmp.path().join(name), name).unwrap();
+        }
+        let mut app = App::initialize(tmp.0.clone(), None, Some(egui::Context::default()));
+        assert!(app.active_tab().loading);
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().entries[1].name, "f2.txt");
+        app.active_tab_mut().move_to(1);
+        app.resort(Sort {field: Field::Size, descending: true, mix_dirs: false});
+        assert!(app.active_tab().loading);
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().entries[0].name, "f10.txt");
+        assert_eq!(app.selected_entry().unwrap().name, "f2.txt");
+        app.resort(Sort {field: Field::Extension, ..Default::default()});
+        app.reload();
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().entries[0].name, "a.rs");
+        assert_eq!(app.selected_entry().unwrap().name, "f2.txt");
+    }
+
+    #[test]
+    #[ignore = "creates 100,000 files to measure traversal and cancellation"]
+    fn search_large_tree() {
+        let lane = crate::search::Lane::default();
+        use crate::search::{LIMIT, Scan};
+        let tmp = TempDir::new();
+        for i in 0..100 {
+            let dir = tmp.path().join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            for j in 0..1000 {
+                fs::write(dir.join(format!("{j}.txt")), []).unwrap();
+            }
+        }
+        let started = std::time::Instant::now();
+        let scan = Scan::start(&lane, tmp.0.clone(), "999.txt", false).unwrap();
+        assert_eq!(scan.rx.iter().count(), 100);
+        eprintln!("100k traversal {:?}", started.elapsed());
+        let scan = Scan::start(&lane, tmp.0.clone(), "*.txt", false).unwrap();
+        assert_eq!(scan.rx.iter().count(), LIMIT);
+        let scan = Scan::start(&lane, tmp.0.clone(), "*.txt", false).unwrap();
+        scan.rx.recv().unwrap();
+        drop(scan);
     }
 
     fn app_with_files(files: usize) -> (TempDir, App) {
@@ -2878,6 +3053,95 @@ mod tests {
         assert!(app.status.contains("已移除书签"));
         let saved = BookmarkStore::load(&data_dir.join("bookmarks.toml"));
         assert!(saved.bookmarks.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_at_drive_root_opens_picker_without_changing_location() {
+        let mut app = App::with_cwd(std::env::temp_dir());
+        let root = PathBuf::from(r"C:\");
+        app.prepare_navigation(VfsLocation::Local(root.clone()));
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::H,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        input.events.push(egui::Event::Text("h".into()));
+        ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        assert!(matches!(&app.picker, Some(Picker::Drives { query, .. }) if query.is_empty()));
+        assert!(app.drives.iter().any(|path| path == &root));
+        assert_eq!(app.active_tab().cwd, root);
+        app.dispatch(Action::ClosePicker);
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, root);
+        app.prepare_navigation(VfsLocation::Local(root.join("child")));
+        app.go_parent();
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, root);
+    }
+
+    #[test]
+    fn drive_picker_selects_current_and_filters_letters_case_insensitively() {
+        let mut app = App::with_cwd(std::env::temp_dir());
+        let c = PathBuf::from(r"C:\");
+        let d = PathBuf::from(r"D:\");
+        app.prepare_navigation(VfsLocation::Local(d.clone()));
+        app.open_drives(vec![c, d.clone()]);
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 1);
+        app.move_picker_selection(-1);
+        assert_eq!(app.picker.as_ref().unwrap().selected(), 0);
+        app.update_picker_query("d".into());
+        assert_eq!(app.picker_len(), 1);
+        assert_eq!(app.filtered_drives("D:").next(), Some(&d));
+        app.close_picker();
+        assert_eq!(app.active_tab().cwd, d);
+    }
+
+    #[test]
+    fn drive_picker_commits_typed_destination_before_enter() {
+        let (tmp, mut app) = app_with_files(1);
+        let target = tmp.path().join("volume");
+        fs::create_dir(&target).unwrap();
+        app.open_drives(vec![tmp.0.clone(), target.clone()]);
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text(target.display().to_string()));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui, None))
+            .textures_delta.clear();
+        assert!(app.picker.is_none());
+        assert_eq!(app.active_tab().cwd, target);
+        assert!(app.pending_delete.is_none());
+    }
+
+    #[test]
+    fn drive_picker_enters_selected_volume_and_rejects_removed_volume() {
+        let (tmp, mut app) = app_with_files(1);
+        let second = tmp.path().join("second");
+        fs::create_dir(&second).unwrap();
+        app.open_drives(vec![tmp.0.clone(), second.clone()]);
+        app.dispatch(Action::MovePickerSelection(1));
+        app.dispatch(Action::CommitPicker);
+        wait_for_dir_load(&mut app);
+        assert_eq!(app.active_tab().cwd, second);
+        assert!(app.picker.is_none());
+        app.open_drives(vec![tmp.path().join("removed")]);
+        app.commit_picker();
+        assert!(app.status_error);
+        assert_eq!(app.active_tab().cwd, second);
     }
 
     #[test]

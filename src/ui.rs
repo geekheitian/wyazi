@@ -105,9 +105,20 @@ pub fn draw(
 ) {
     let ctx = ui.ctx().clone();
     app.poll_events(&ctx);
+    if let Some(panel) = app.tools.take() {
+        egui::CentralPanel::default().show(ui, |ui| panel.draw(app, ui));
+        return;
+    }
 
     let mut actions = Vec::new();
     handle_input(app, &ctx, &mut actions);
+    if actions.iter().any(|action| matches!(action, Action::Tools(_))) {
+        dispatch_actions(app, &mut actions, &ctx, frame);
+        if let Some(panel) = app.tools.take() {
+            egui::CentralPanel::default().show(ui, |ui| panel.draw(app, ui));
+            return;
+        }
+    }
     if app.drag_initiated
         && ctx.input(|i| {
             !i.pointer.primary_down() || i.pointer.primary_pressed()
@@ -317,7 +328,10 @@ fn handle_input(
             let ctrl = modifiers.ctrl || modifiers.command;
             match key {
                 Key::Escape => actions.push(Action::ClosePicker),
-                Key::Enter if !ime => actions.push(Action::CommitPicker),
+                // The drive picker commits after its text edit has consumed this frame.
+                Key::Enter if !ime && !matches!(app.picker, Some(Picker::Drives { .. })) => {
+                    actions.push(Action::CommitPicker);
+                }
                 Key::ArrowDown if !ime => {
                     actions.push(Action::MovePickerSelection(1));
                 }
@@ -391,7 +405,7 @@ fn handle_input(
         .plugin::<egui::text_selection::LabelSelectionState>()
         .lock()
         .has_selection();
-    for event in &events {
+    for (index, event) in events.iter().enumerate() {
         let egui::Event::Key {
             key,
             pressed: true,
@@ -420,6 +434,22 @@ fn handle_input(
         let Some(action) = resolved else {
             continue;
         };
+        if matches!(action, Action::Tools(_))
+            || (matches!(action, Action::GoParent) && app.at_drive_root())
+        {
+            // Route keys typed in the same frame to the new panel. Skip the
+            // opener and its own text event so "s" starts an empty search.
+            let mut start = index + 1;
+            if matches!(events.get(start), Some(egui::Event::Text(_)))
+                && !matches!(key, Key::Backspace | Key::ArrowLeft)
+                && !modifiers.command && !modifiers.ctrl
+            {
+                start += 1;
+            }
+            ctx.input_mut(|input| input.events = events[start..].to_vec());
+            actions.push(action);
+            break;
+        }
         let is_escape = matches!(action, Action::CloseFilterClear);
         let had_marks = app.active_tab().visual_anchor.is_some()
             || !app.active_tab().marked.is_empty();
@@ -518,7 +548,12 @@ fn top_bar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             ui.separator();
         }
         ui.horizontal(|ui| {
-            if ui.button("↑").on_hover_text("上级 (h)").clicked() {
+            let parent_hint = if app.at_drive_root() {
+                "此电脑 · 切换盘符 (h)"
+            } else {
+                "上级 (h)"
+            };
+            if ui.button("↑").on_hover_text(parent_hint).clicked() {
                 panel_actions.push(Action::GoParent);
             }
             if ui.button("⟳").on_hover_text("刷新").clicked() {
@@ -764,7 +799,7 @@ fn status_bar(
         ui.horizontal(|ui| {
             if app.status.is_empty() {
                 ui.weak(
-                    "j/k 移动 · l 打开 · h 上级 · y/x/p 复制/剪切/粘贴 · u 撤销 · e 解压 · d 删除 · r 重命名 · a 新建 · Space 标记 · . 隐藏 · / 过滤",
+                    "j/k 移动 · l 打开 · h 上级 · / 过滤 · s 搜索 · F6 排序 · Ctrl/Cmd+Shift+P 命令 · ? 帮助",
                 );
             } else {
                 let color = if app.status_error {
@@ -2512,10 +2547,15 @@ fn picker_window(
         return;
     };
     let title = match &picker {
+        Picker::Drives { .. } => "此电脑 · 选择驱动器",
         Picker::Bookmarks { .. } => "书签",
         Picker::History { .. } => "目录历史",
     };
     let is_bookmarks = matches!(picker, Picker::Bookmarks { .. });
+    let is_drives = matches!(picker, Picker::Drives { .. });
+    let commit_drive = is_drives && !app.ime_composing
+        && ctx.input(|i| i.key_pressed(Key::Enter)
+            && !i.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
     let selected = picker.selected();
     let focus = app.picker_focus;
     let scroll_to_selected = app.picker_scroll_to_selected;
@@ -2525,7 +2565,12 @@ fn picker_window(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
-            let hint = if is_bookmarks {
+            if is_drives && focus {
+                ui.memory_mut(|memory| memory.request_focus(picker_id()));
+            }
+            let hint = if is_drives {
+                "输入盘符，例如 D"
+            } else if is_bookmarks {
                 "搜索书签…"
             } else {
                 "搜索最近目录…"
@@ -2544,7 +2589,11 @@ fn picker_window(
                 actions.push(Action::UpdatePickerQuery(query.clone()));
             }
             ui.separator();
-            let items: Vec<(String, PathBuf)> = if is_bookmarks {
+            let items: Vec<(String, PathBuf)> = if is_drives {
+                app.filtered_drives(&query)
+                    .map(|path| (path.display().to_string(), path.clone()))
+                    .collect()
+            } else if is_bookmarks {
                 app.bookmarks
                     .filter(&query)
                     .iter()
@@ -2565,7 +2614,9 @@ fn picker_window(
                     .collect()
             };
             if items.is_empty() {
-                ui.weak(if is_bookmarks {
+                ui.weak(if is_drives {
+                    "没有匹配的驱动器"
+                } else if is_bookmarks {
                     "没有匹配的书签"
                 } else {
                     "没有匹配的目录历史"
@@ -2609,6 +2660,9 @@ fn picker_window(
                             });
                         }
                     });
+            }
+            if commit_drive && !items.is_empty() {
+                actions.push(Action::CommitPicker);
             }
             if scroll_to_selected {
                 actions.push(Action::ClearPickerScroll);

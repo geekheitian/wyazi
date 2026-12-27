@@ -21,7 +21,6 @@ impl KeySpec {
             && self.alt == modifiers.alt
     }
 
-    #[cfg(test)]
     pub fn modifiers(&self) -> Modifiers {
         Modifiers {
             alt: self.alt,
@@ -33,6 +32,7 @@ impl KeySpec {
     }
 }
 
+#[derive(Clone)]
 pub struct Keymap {
     pending_g: bool,
     overrides: Vec<(KeySpec, Action)>,
@@ -40,6 +40,10 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    pub fn reset_sequence(&mut self) {
+        self.pending_g = false;
+    }
+
     pub fn new() -> Self {
         Self {
             pending_g: false,
@@ -189,6 +193,10 @@ impl Keymap {
             Key::E if plain && modifiers.shift => Some(Action::RevealInSystem(None)),
             Key::Period if plain => Some(Action::ToggleHidden),
             Key::Backslash if plain => Some(Action::ToggleThreePane),
+            Key::S if unmodified => Some(Action::Tools(crate::tools::Mode::Search)),
+            Key::F6 if unmodified => Some(Action::Tools(crate::tools::Mode::Sort)),
+            Key::P if ctrl && modifiers.shift && !modifiers.alt => Some(Action::Tools(crate::tools::Mode::Commands)),
+            Key::Questionmark | Key::Slash if plain && (modifiers.shift || key == Key::Questionmark) => Some(Action::Tools(crate::tools::Mode::Help)),
             Key::Slash if plain => Some(Action::OpenFilter),
             Key::Escape if plain => Some(Action::CloseFilterClear),
             Key::T if unmodified => Some(Action::NewTab),
@@ -272,6 +280,10 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "toggle_bookmark" => Action::ToggleBookmark,
         "open_history" => Action::OpenHistory,
         "toggle_markdown_source" => Action::ToggleMarkdownSource,
+        "search" => Action::Tools(crate::tools::Mode::Search),
+        "sort" => Action::Tools(crate::tools::Mode::Sort),
+        "commands" => Action::Tools(crate::tools::Mode::Commands),
+        "help" => Action::Tools(crate::tools::Mode::Help),
         "calc_size" => Action::CalcSize,
         "prev_preview_page" => Action::PrevPreviewPage,
         "next_preview_page" => Action::NextPreviewPage,
@@ -318,6 +330,10 @@ pub fn action_name(action: &Action) -> Option<&'static str> {
         Action::ToggleBookmark => "toggle_bookmark",
         Action::OpenHistory => "open_history",
         Action::ToggleMarkdownSource => "toggle_markdown_source",
+        Action::Tools(crate::tools::Mode::Search) => "search",
+        Action::Tools(crate::tools::Mode::Sort) => "sort",
+        Action::Tools(crate::tools::Mode::Commands) => "commands",
+        Action::Tools(crate::tools::Mode::Help) => "help",
         Action::CalcSize => "calc_size",
         Action::PrevPreviewPage => "prev_preview_page",
         Action::NextPreviewPage => "next_preview_page",

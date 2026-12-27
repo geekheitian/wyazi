@@ -8,6 +8,7 @@ use crate::vfs::VfsLocation;
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Tab {
+    pub sort: crate::sort::Sort,
     pub id: u64,
     pub location: VfsLocation,
     /// Local fallback directory, kept in sync with `location`.
@@ -37,6 +38,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
+            sort: Default::default(),
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             location: VfsLocation::Local(cwd.clone()),
             cwd,

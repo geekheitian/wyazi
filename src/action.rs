@@ -4,6 +4,7 @@ use crate::vfs::VfsLocation;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    Tools(crate::tools::Mode),
     MoveSel(isize),
     MoveTo(usize),
     SelectRow(usize),
